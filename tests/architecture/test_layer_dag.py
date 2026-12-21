@@ -157,6 +157,18 @@ def test_lsp_modules_import_downward_even_for_type_checking():
     )
 
 
+def test_remote_exec_modules_import_downward_even_for_type_checking():
+    blocked = {"backend", "http_service", "chat_session"}
+    _assert_downward_imports(
+        "reuleauxcoder.extensions.remote_exec",
+        {
+            "workspace_port": blocked | {"process_port"},
+            "process_port": blocked | {"workspace_port"},
+            "chat_session": {"http_service", "backend"},
+        },
+    )
+
+
 def test_no_runtime_module_import_cycles(runtime_imports):
     graph = {
         module: {target for _, _, target in imports if target in runtime_imports}

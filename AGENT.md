@@ -271,6 +271,8 @@ Default matrix: Python, TypeScript 7 native, TypeScript 6 legacy, JavaScript, YA
 
 The host remote-exec extension owns authentication, peer registry, relay protocol, artifact validation, cleanup and presentation. The Go peer owns CLI transport, heartbeat/poll/retry, workspace confinement, atomic filesystem primitives, process lifecycle and terminal size reporting.
 
+In `extensions/remote_exec/`, `backend.py` composes the independent `workspace_port.py` and `process_port.py` adapters. `http_service.py` handles routing and authentication, while `chat_session.py` owns events, interactions and control. Keep imports downward even for type checking.
+
 Interactive remote chat streams host-rendered output and forwards approvals to the same host approval path. The peer should not duplicate model, command, tool-policy, diff, hook, LSP or presentation semantics.
 
 ## Configuration
