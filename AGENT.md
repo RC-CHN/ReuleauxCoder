@@ -62,7 +62,9 @@ Canonical provider messages use exactly one leading `system` message. Project co
 
 ## LLM providers and request modes
 
-`domain/llm/models.py` and `protocols.py` define the provider-neutral response and client surface. `services/llm/client.py` owns normalized streaming, retry/cancellation, tool argument parsing, usage accounting and runtime reconfiguration. `services/llm/providers.py` owns wire adapters. Supported provider/request-mode pairs are:
+`domain/llm/models.py` and `protocols.py` define the provider-neutral response and client surface. `services/llm/client.py` coordinates chat hooks, retries, image recovery, usage reporting and runtime reconfiguration. `streaming.py` handles cancellable stream opening and consumption, response assembly and tool argument parsing. `providers.py` owns wire adapters and `diagnostics.py` builds debug traces and saves error reports. These three modules never import the client, even for type checking.
+
+Supported provider/request-mode pairs are:
 
 - `openai-compatible` + `chat-completions` (the compatibility default);
 - `openai-compatible` + `responses` (explicit opt-in);

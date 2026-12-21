@@ -9,11 +9,13 @@ import reuleauxcoder.services.llm.client as llm_client_module
 from reuleauxcoder.domain.hooks.base import TransformHook
 from reuleauxcoder.domain.hooks.registry import HookExecutionError, HookRegistry
 from reuleauxcoder.domain.hooks.types import BeforeLLMRequestContext, HookPoint
+from reuleauxcoder.domain.llm.errors import IncompleteModelResponse
 from reuleauxcoder.domain.llm.models import (
     EMPTY_ASSISTANT_CONTENT_PLACEHOLDER,
     LLMResponse,
     ToolCall,
 )
+from reuleauxcoder.domain.llm.usage import track_usage
 from reuleauxcoder.app.ui_events import UIEventBus, UIEventLevel
 from reuleauxcoder.app.ui_events import RuntimeEventPayload
 from reuleauxcoder.domain.runtime.events import OperationPhaseChanged
@@ -466,6 +468,66 @@ def _fake_tool_call_delta(arguments: object):
         id="provider-call-id",
         function=SimpleNamespace(name="shell", arguments=arguments),
     )
+
+
+def test_truncated_stream_keeps_usage_without_parsing_partial_tool_calls(monkeypatch):
+    llm = LLM(model="demo-model", api_key="test")
+    chunk = _FakeChunk(content="Part", tool_calls=[_fake_tool_call_delta('{"file":')])
+    chunk.choices[0].finish_reason = "length"
+    usage_chunk = SimpleNamespace(choices=[], usage=_FakeUsage(30, 7, cached_tokens=10))
+    monkeypatch.setattr(llm, "_call_with_retry", lambda params: iter([chunk, usage_chunk]))
+    usage = []
+
+    with track_usage(lambda: usage.append), pytest.raises(IncompleteModelResponse) as raised:
+        llm.chat([{"role": "user", "content": "Hi"}])
+
+    assert raised.value.response == LLMResponse(
+        content="Part",
+        finish_reason="length",
+        prompt_tokens=30,
+        completion_tokens=7,
+        cached_input_tokens=10,
+    )
+    assert usage == [
+        {
+            "input_tokens": 30,
+            "cached_input_tokens": 10,
+            "output_tokens": 7,
+            "estimated": False,
+        }
+    ]
+
+
+def test_cancelled_stream_estimates_usage_only_after_first_chunk(monkeypatch):
+    llm = LLM(model="demo-model", api_key="test")
+    messages = [{"role": "user", "content": "Hi"}]
+    usage = []
+
+    def cancel_after(chunks):
+        yield from chunks
+        raise LLMRequestCancelled("LLM stream cancelled")
+
+    chunks = []
+    monkeypatch.setattr(llm, "_call_with_retry", lambda params: cancel_after(chunks))
+    with track_usage(lambda: usage.append):
+        with pytest.raises(LLMRequestCancelled):
+            llm.chat(messages)
+        assert usage == []
+
+        chunk = _FakeChunk(content="Answer")
+        chunk.choices[0].delta.reasoning_content = "Thinking"
+        chunks.append(chunk)
+        with pytest.raises(LLMRequestCancelled):
+            llm.chat(messages)
+
+    assert usage == [
+        {
+            "input_tokens": len(json.dumps(messages)) // 4,
+            "cached_input_tokens": None,
+            "output_tokens": len("AnswerThinking{}") // 4,
+            "estimated": True,
+        }
+    ]
 
 
 def test_llm_rejects_malformed_tool_arguments_with_safe_failure_facts(

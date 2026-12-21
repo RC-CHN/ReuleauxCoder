@@ -115,6 +115,15 @@ def test_session_persistence_imports_flow_downward_even_for_type_checking():
     )
 
 
+def test_llm_modules_import_downward_even_for_type_checking():
+    # The package also re-exports LLM from client.py.
+    blocked = {"client", "LLM"}
+    _assert_downward_imports(
+        "reuleauxcoder.services.llm",
+        {"streaming": blocked, "providers": blocked, "diagnostics": blocked},
+    )
+
+
 def test_tool_stages_import_downward_even_for_type_checking():
     # The package also exposes Agent through a lazy import of agent.py.
     blocked = {"agent", "Agent", "tool_execution"}
