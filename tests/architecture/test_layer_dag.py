@@ -182,6 +182,18 @@ def test_remote_exec_modules_import_downward_even_for_type_checking():
     )
 
 
+def test_builtin_web_and_shell_tools_import_downward_even_for_type_checking():
+    _assert_downward_imports(
+        "reuleauxcoder.extensions.tools.builtin",
+        {
+            "_web_extract": {"web", "_web_search"},
+            "_web_search": {"web"},
+            "_shell_common": {"shell", "shell_session"},
+            "shell_session": {"shell"},
+        },
+    )
+
+
 def test_no_runtime_module_import_cycles(runtime_imports):
     graph = {
         module: {target for _, _, target in imports if target in runtime_imports}
