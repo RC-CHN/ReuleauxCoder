@@ -135,6 +135,17 @@ def test_subagent_modules_import_downward_even_for_type_checking():
     )
 
 
+def test_lsp_modules_import_downward_even_for_type_checking():
+    _assert_downward_imports(
+        "reuleauxcoder.extensions.lsp",
+        {
+            "status": {"manager", "diagnostics_store", "transport_pool"},
+            "diagnostics_store": {"manager", "transport_pool"},
+            "transport_pool": {"manager", "diagnostics_store"},
+        },
+    )
+
+
 def test_no_runtime_module_import_cycles(runtime_imports):
     graph = {
         module: {target for _, _, target in imports if target in runtime_imports}

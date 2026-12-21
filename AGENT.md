@@ -245,7 +245,7 @@ Subagents receive rebuilt scoped tools/hooks instead of sharing mutable instance
 
 ## LSP
 
-`extensions/lsp/manager.py` owns the worker thread, workspace/language clients, document versions, generation watermarks and diagnostic batches. `client.py` owns JSON-RPC/LSP transport. `registry.py` owns language detection and server commands.
+`extensions/lsp/manager.py` owns the shared state, locks, worker event loop and synchronous tool bridge. Its two mixins in `diagnostics_store.py` and `transport_pool.py` handle routed diagnostic outcomes and per-workspace server lifecycles respectively. Both depend on `status.py` for request models, transport transitions, failure snapshots and metrics. Keep these imports downward even under `TYPE_CHECKING`. `client.py` owns JSON-RPC/LSP transport. `registry.py` owns language detection and server commands.
 
 `documents.py` owns bounded stable file reads and handle cleanup. Subagent prompt
 and result projection live in `extensions/subagent/result_projection.py`, whose
