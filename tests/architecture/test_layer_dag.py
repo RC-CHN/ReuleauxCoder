@@ -90,6 +90,28 @@ def test_top_level_layer_dependencies_flow_downward(runtime_imports):
     assert not violations, "\n".join(violations)
 
 
+def test_session_persistence_imports_flow_downward_even_for_type_checking():
+    package = "reuleauxcoder.infrastructure.persistence"
+    directory = PACKAGE / "infrastructure" / "persistence"
+    forbidden = {
+        "session_io": {"session_store", "session_directory", "session_inventory"},
+        "session_directory": {"session_store", "session_inventory"},
+        "session_inventory": {"session_store", "session_directory"},
+    }
+    modules = {f"{package}.{path.stem}" for path in directory.glob("*.py")}
+    for name, blocked in forbidden.items():
+        path = directory / f"{name}.py"
+        visitor = _RuntimeImports(package, modules)
+        # Visit import statements directly so TYPE_CHECKING branches count too.
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                visitor.visit(node)
+        for line, target in visitor.imports:
+            assert target not in {f"{package}.{item}" for item in blocked}, (
+                f"{path}:{line}: {name} -> {target}"
+            )
+
+
 def test_no_runtime_module_import_cycles(runtime_imports):
     graph = {
         module: {target for _, _, target in imports if target in runtime_imports}

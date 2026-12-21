@@ -196,7 +196,7 @@ Other command families include `/help`, `/model`, `/mode`, `/approval`, `/skills
 
 ## Sessions
 
-`domain/session/models.py`, `infrastructure/persistence/session_store.py`, and `app/runtime/session_state.py` own session persistence and restoration.
+`domain/session/models.py` defines session data and `app/runtime/session_state.py` coordinates runtime restoration. In `infrastructure/persistence/`, `session_store.py` owns locks, write cursors, sequence floors and projection coordination. `session_directory.py` reads and writes snapshots and recovers history. `session_inventory.py` validates manifests and ranks sessions. Both use `session_io.py` for safe file access, atomic writes and writer leases.
 
 New sessions use a directory containing append-only `events.jsonl`, canonical `replay.json`, immutable `requests/`, `checkpoints/`, tool artifacts and a manifest; a lightweight JSON compatibility snapshot remains. Replay schema v3 includes wire-affecting request settings, exact hook-transformed provider payload hashes, and an aligned per-item ledger/checkpoint provenance vector that stays outside the provider payload. Resume preserves old base instructions and appends runtime/environment changes at the tail. Saved control state includes Plan/Progress revisions, actual usage observations and cache/checkpoint metadata.
 
