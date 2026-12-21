@@ -381,6 +381,43 @@ def test_human_guidance_precedes_unconsumed_parent_guidance() -> None:
     manager.shutdown()
 
 
+def test_guidance_publishes_outside_lock_before_resuming() -> None:
+    manager = SubagentManager(parent_agent_id="root")
+    trace = []
+
+    def record(step):
+        assert not manager._lock.locked()
+        trace.append(step)
+
+    parent = SimpleNamespace(
+        agent_id="root",
+        history_ledger=SimpleNamespace(
+            append=lambda kind, payload, **kwargs: record(kind)
+        ),
+        persist_runtime_snapshot=lambda: record("persist"),
+        _emit_event=lambda event: record(event.data["status"]),
+    )
+    manager.bind_root_agent(parent)
+    job = SubagentJob(
+        id="sj_parked", mode="explore", task="wait", status="blocked",
+        created_at=time.time(), resume_reference="checkpoint",
+    )
+    manager._jobs[job.id] = job
+    manager._message_queues[job.id] = deque()
+    manager._job_schedulers[job.id] = lambda: record("schedule") or True
+
+    assert manager.send_message(job.id, "continue")
+    assert trace == [
+        "subagent_communication_queued",
+        "persist",
+        "subagent_job_changed",
+        "persist",
+        "resuming",
+        "schedule",
+    ]
+    manager.shutdown()
+
+
 def test_wait_subscription_cannot_lose_new_mailbox_activity() -> None:
     parent = _Parent()
     manager = SubagentManager(parent_agent_id=parent.agent_id)
@@ -653,9 +690,6 @@ def test_restored_blocked_job_resumes_same_identity_after_guidance(
         calls.append(kwargs)
         return SubagentResult(status="ok", summary="resumed")
 
-    monkeypatch.setattr(
-        "reuleauxcoder.extensions.subagent.manager.run_subagent_task", run
-    )
     parent = _Parent()
     checkpoint = tmp_path / "checkpoint.json"
     checkpoint.write_text('{"messages": []}', encoding="utf-8")
@@ -679,6 +713,10 @@ def test_restored_blocked_job_resumes_same_identity_after_guidance(
     assert manager.restore_from_history(parent, parent.history_ledger.events) == 1
     assert manager.get_job("sj_blocked").status == "blocked"
 
+    # The dormant scheduler must resolve the runner when guidance arrives.
+    monkeypatch.setattr(
+        "reuleauxcoder.extensions.subagent.manager.run_subagent_task", run
+    )
     assert manager.send_message("sj_blocked", "Choose the compatible API")
     terminal = manager.wait_job("sj_blocked", timeout=2)
 

@@ -124,6 +124,17 @@ def test_tool_stages_import_downward_even_for_type_checking():
     )
 
 
+def test_subagent_modules_import_downward_even_for_type_checking():
+    _assert_downward_imports(
+        "reuleauxcoder.extensions.subagent",
+        {
+            "execution": {"manager", "mailbox", "restore"},
+            "mailbox": {"manager", "restore", "execution"},
+            "restore": {"manager", "execution"},
+        },
+    )
+
+
 def test_no_runtime_module_import_cycles(runtime_imports):
     graph = {
         module: {target for _, _, target in imports if target in runtime_imports}
