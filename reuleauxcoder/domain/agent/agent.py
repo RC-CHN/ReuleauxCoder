@@ -12,6 +12,8 @@ import time
 import uuid
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
     from reuleauxcoder.domain.approval import ApprovalProvider
     from reuleauxcoder.domain.llm.protocols import LLMProtocol
     from reuleauxcoder.domain.process_manager import ProcessManager
@@ -23,10 +25,20 @@ if TYPE_CHECKING:
     from reuleauxcoder.extensions.mcp.manager import MCPManager
     from reuleauxcoder.extensions.remote_exec.server import RelayServer
     from reuleauxcoder.extensions.skills.service import SkillsService
-    from reuleauxcoder.extensions.subagent.manager import SubagentManager
     from reuleauxcoder.infrastructure.persistence.notes_store import NoteStore
     from reuleauxcoder.infrastructure.version_control import GitMonitor
     from reuleauxcoder.app.interaction_contracts import UIInteractor
+
+    class _SubagentMailbox(Protocol):
+        """The parent only needs to inspect jobs and consume their messages."""
+
+        def list_jobs(self) -> list[Any]: ...
+        def drain_completed_for_parent(
+            self, *, parent_state_lock: threading.Lock, parent_agent_id: str
+        ) -> list[Any]: ...
+        def drain_parent_messages(self, parent_agent_id: str) -> list[Any]: ...
+        def acknowledge_parent_message(self, item_id: str) -> bool: ...
+        def release_parent_message(self, item_id: str) -> None: ...
 
 from reuleauxcoder.domain.agent.events import AgentEvent, AgentEventType
 from reuleauxcoder.domain.agent.loop import AgentLoop
@@ -188,7 +200,7 @@ class Agent:
         self.lsp_manager: LspManager | None = None
         self.git_monitor: GitMonitor | None = None
         self.relay_server: RelayServer | None = None
-        self._subagent_manager: SubagentManager | None = None
+        self._subagent_manager: _SubagentMailbox | None = None
         self.subagent_depth = 0
         self.parent_agent_id: str | None = None
         self.subagent_job_id: str | None = None
