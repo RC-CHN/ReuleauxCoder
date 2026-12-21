@@ -572,7 +572,8 @@ class RuntimeServer:
                             turn_admission=self._admit_goal_turn(value),
                         )
                         result = CommandResult(
-                            session_id=self.commands.session_id, response=response
+                            session_id=self.commands.session_id, response=response,
+                            turn_outcome=getattr(self.agent, "last_turn_outcome", None),
                         )
                     else:
                         result = self.commands.submit(
@@ -587,7 +588,8 @@ class RuntimeServer:
                             self.commands.prepare_chat_input(value), clear_stop=False
                         )
                         result = CommandResult(
-                            session_id=self.commands.session_id, response=response
+                            session_id=self.commands.session_id, response=response,
+                            turn_outcome=getattr(self.agent, "last_turn_outcome", None),
                         )
                     self._notify("runtime.completed", result=encode(result))
                     if result.control == "exit":

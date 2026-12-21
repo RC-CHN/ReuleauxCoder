@@ -82,6 +82,7 @@ class AgentState:
     current_round: int = 0
     total_tool_calls: int = 0
     total_model_calls: int = 0
+    total_cached_input_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +282,7 @@ class Agent:
         )
 
         # Execution components
+        self.last_turn_outcome: str = "completed"
         self.approval_provider = approval_provider
         if loop is not None:
             self._loop = loop
@@ -743,6 +745,7 @@ class Agent:
         self.state.total_model_calls += 1
         self.state.total_prompt_tokens += response.prompt_tokens
         self.state.total_completion_tokens += response.completion_tokens
+        self.state.total_cached_input_tokens += response.cached_input_tokens or 0
         self.history_ledger.append(
             "compaction_response",
             {
@@ -1553,9 +1556,13 @@ class Agent:
             while True:
                 try:
                     result = self._loop.run()
+                    self.last_turn_outcome = getattr(
+                        self._loop, "last_turn_outcome", "completed"
+                    )
                 except LLMRequestCancelled:
                     if not self.stop_requested():
                         raise
+                    self.last_turn_outcome = "cancelled"
                     result = "(stopped by cancellation request)"
                 with self._steering_lock:
                     pending = any(
@@ -1567,6 +1574,7 @@ class Agent:
                         self._accepting_user_steering = False
                         break
             if self.stop_requested():
+                self.last_turn_outcome = "cancelled"
                 self.discard_pending_user_steering(reason="turn_stop")
                 self._record_turn_interrupted_marker()
         except BaseException as e:
@@ -1600,7 +1608,7 @@ class Agent:
         )
         self.history_ledger.append(
             "agent_lifecycle",
-            {"state": "turn_completed"},
+            {"state": "turn_completed", "outcome": self.last_turn_outcome},
             agent_id=self.agent_id,
             turn_id=self._current_turn_id,
         )
@@ -1659,6 +1667,7 @@ class Agent:
             self._context_revision += 1
         self.state.total_prompt_tokens = 0
         self.state.total_completion_tokens = 0
+        self.state.total_cached_input_tokens = 0
         self.state.current_round = 0
         self.state.total_model_calls = 0
         self._current_turn_id = None

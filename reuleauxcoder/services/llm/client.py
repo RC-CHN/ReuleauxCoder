@@ -41,11 +41,11 @@ from reuleauxcoder.domain.llm.errors import (
 )
 from reuleauxcoder.domain.llm.models import ToolCall as ToolCall, LLMResponse
 from reuleauxcoder.domain.runtime.performance import RuntimePerformanceMonitor
-from reuleauxcoder.infrastructure.fs.paths import get_diagnostics_dir
 from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 from reuleauxcoder.services.llm.diagnostics import (
     build_debug_trace,
     persist_llm_error_diagnostic,
+    resolve_diagnostics_dir,
     snapshot_messages as snapshot_messages,
 )
 from reuleauxcoder.services.llm.sanitizer import (
@@ -104,9 +104,10 @@ def canonicalize_request_params(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _persist_debug_trace(
-    payload: dict[str, Any], *, session_id: str | None, trace_id: str | None
+    payload: dict[str, Any], *, session_id: str | None, trace_id: str | None,
+    diagnostics_dir: Path | str | None = None,
 ) -> Path:
-    diagnostics_dir = get_diagnostics_dir()
+    diagnostics_dir = resolve_diagnostics_dir(diagnostics_dir)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     session_slug = session_id or "no_session"
     trace_slug = trace_id or "no_trace"
@@ -223,8 +224,10 @@ class LLM:
         debug_trace: bool = False,
         ui_bus: UIEventBusPort | None = None,
         support_modal: tuple[str, ...] = ("text",),
+        diagnostics_dir: Path | str | None = None,
     ):
         self.model = model
+        self.diagnostics_dir = diagnostics_dir
         self.support_modal = input_modalities(support_modal)
         self.image_store: ImageStorePort | None = None
         self._image_recovery_key: tuple | None = None
@@ -810,7 +813,8 @@ class LLM:
                 response=response, metadata=before_context.metadata,
             )
             trace_path = _persist_debug_trace(
-                trace_payload, session_id=session_id, trace_id=trace_id
+                trace_payload, session_id=session_id, trace_id=trace_id,
+                diagnostics_dir=self.diagnostics_dir,
             )
             self.last_debug_trace_path = str(trace_path)
             self._emit_debug(
@@ -865,6 +869,7 @@ class LLM:
                 sanitized_messages=messages,
                 error=error,
                 metadata=dict(before_context.metadata),
+                diagnostics_dir=self.diagnostics_dir,
             )
         except Exception as diagnostic_error:
             with suppress(Exception):

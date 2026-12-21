@@ -18,6 +18,14 @@ MAX_TOOL_RESULT_CHARS = 500
 MAX_ERROR_BODY_CHARS = 4000
 
 
+def resolve_diagnostics_dir(directory: Path | str | None) -> Path:
+    if directory is None:
+        return get_diagnostics_dir()
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def snapshot_messages(
     messages: list[dict], limit: int = MAX_SNAPSHOT_MESSAGES
 ) -> list[dict[str, Any]]:
@@ -143,9 +151,10 @@ def persist_llm_error_diagnostic(
     sanitized_messages: list[dict],
     error: Exception,
     metadata: dict[str, Any] | None = None,
+    diagnostics_dir: Path | str | None = None,
 ) -> Path:
     """Persist an LLM error diagnostic JSON dump and return the path."""
-    diagnostics_dir = get_diagnostics_dir()
+    diagnostics_dir = resolve_diagnostics_dir(diagnostics_dir)
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     session_slug = session_id or "no_session"
     file_path = diagnostics_dir / f"llm_error_{timestamp}_{session_slug}.json"

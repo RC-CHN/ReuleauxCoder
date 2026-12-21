@@ -179,6 +179,7 @@ class AgentLoop:
             state=getattr(agent, "request_projection_state", RequestProjectionState()),
         )
         self.last_response_streamed = False
+        self.last_turn_outcome: str = "completed"
         self.round_limit_reached = False
 
     def _flush_runtime_issues(self) -> bool:
@@ -540,6 +541,7 @@ class AgentLoop:
         cached_tokens = getattr(resp, "cached_input_tokens", None)
         self.agent.state.total_prompt_tokens += resp.prompt_tokens
         self.agent.state.total_completion_tokens += resp.completion_tokens
+        self.agent.state.total_cached_input_tokens += cached_tokens or 0
         self.agent.context.observe_usage(
             actual_prompt_tokens=resp.prompt_tokens,
             cached_input_tokens=cached_tokens,
@@ -581,16 +583,20 @@ class AgentLoop:
 
     def run(self) -> str:
         """Run the conversation loop."""
+        self.last_turn_outcome = "completed"
         self.round_limit_reached = False
         self.agent.report_operation_phase("mcp_wait")
         self.agent.seal_startup_capabilities()
         if not self._flush_runtime_issues():
+            self.last_turn_outcome = "runtime_issues_failed"
             return "(stopped: runtime failure facts could not be published)"
         if self.agent.stop_requested():
+            self.last_turn_outcome = "cancelled"
             return "(stopped by cancellation request)"
 
         for round_num in range(self.agent.max_rounds):
             if self.agent.stop_requested():
+                self.last_turn_outcome = "cancelled"
                 return "(stopped by cancellation request)"
             if (
                 self.agent.max_total_tokens is not None
@@ -598,6 +604,7 @@ class AgentLoop:
                 + self.agent.state.total_completion_tokens
                 >= self.agent.max_total_tokens
             ):
+                self.last_turn_outcome = "token_budget"
                 return "(sub-agent token budget exhausted)"
 
             message_source = self.agent._external_message_source
@@ -620,6 +627,7 @@ class AgentLoop:
             self.agent.state.current_round = round_num
             dispatched_attempt = self._dispatch_round_attempt(round_num)
             if dispatched_attempt is None:
+                self.last_turn_outcome = "token_budget"
                 return "(sub-agent token budget exhausted before request)"
             (
                 resp,
@@ -652,6 +660,7 @@ class AgentLoop:
                     self.agent._inject_completed_subagent_jobs()
                     continue
                 self.last_response_streamed = streamed_output
+                self.last_turn_outcome = "completed"
                 return resp.content
 
             # Tool calls -> execute
@@ -729,10 +738,12 @@ class AgentLoop:
                     )
 
             if not self._flush_runtime_issues():
+                self.last_turn_outcome = "runtime_issues_failed"
                 return "(stopped: runtime failure facts could not be published)"
 
             if self.agent._park_request is not None:
                 request_id = self.agent._park_request.get("guidance_request_id", "-")
+                self.last_turn_outcome = "parked"
                 return f"(sub-agent parked for guidance: {request_id})"
 
             # Flush any sub-agent injections buffered during tool execution.
@@ -741,10 +752,12 @@ class AgentLoop:
 
         self.round_limit_reached = True
         if self.agent.stop_requested():
+            self.last_turn_outcome = "cancelled"
             return "(stopped by cancellation request)"
 
         # The runtime can resume the same goal with its existing history and tools.
         if self.agent.max_rounds > 0 and self.agent.can_auto_continue_goal():
+            self.last_turn_outcome = "max_rounds"
             return ""
 
         summary_prompt = (
@@ -765,9 +778,11 @@ class AgentLoop:
         )
         attempt = self._dispatch_round_attempt(self.agent.max_rounds, final_handoff=True)
         if attempt is None:
+            self.last_turn_outcome = "token_budget"
             return "(sub-agent token budget exhausted before final handoff)"
         summary_resp, summary_streamed, _, _ = attempt
 
         self.last_response_streamed = summary_streamed
         self.agent._append_message(summary_resp.message, source="assistant_summary")
+        self.last_turn_outcome = "max_rounds"
         return summary_resp.content or "(reached maximum tool-call rounds)"

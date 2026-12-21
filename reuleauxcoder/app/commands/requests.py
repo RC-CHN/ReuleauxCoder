@@ -21,3 +21,4 @@ class CommandResult:
     plan: PlanState | None = None
     progress: ProgressState | None = None
     response: str | None = None
+    turn_outcome: str | None = None
