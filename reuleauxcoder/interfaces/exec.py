@@ -1,19 +1,22 @@
-"""Machine-readable read-only exec and review commands."""
+"""Machine-readable exec and read-only review commands."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import tempfile
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 
-from reuleauxcoder.domain.exec import ExecSpec
-from reuleauxcoder.domain.jobs import EXIT_CODES
+from reuleauxcoder.domain.exec import ExecSpec, get_execution_policy, valid_exec_id
+from reuleauxcoder.domain.jobs import EXIT_CODES, JobCheck
+from reuleauxcoder.infrastructure.persistence.job_store import LeaseBusy, is_locked
 from reuleauxcoder.infrastructure.persistence.run_paths import (
     ExecJournal,
     ExecStore,
     ensure_store_outside_workspace,
+    workspace_unattended_lock_path,
 )
 from reuleauxcoder.infrastructure.version_control.review_diff import collect_review_diff
 from reuleauxcoder.interfaces.jobs import _print, _text
@@ -25,7 +28,7 @@ def _parser(review, command):
     prog = "rcoder review" if review else "rcoder exec"
     parser = argparse.ArgumentParser(
         prog=f"{prog} {command}" if command else prog,
-        description="Review Git changes" if review else "Run a single read-only task",
+        description="Review Git changes" if review else "Run a non-interactive task",
         epilog=None if review or command else "Run commands: " + ", ".join(_COMMANDS),
         allow_abbrev=False,
     )
@@ -52,19 +55,28 @@ def _parser(review, command):
     parser.add_argument("--effort", choices=("low", "medium", "high"))
     parser.add_argument("-o", "--output")
     parser.add_argument("--ephemeral", action="store_true")
-    parser.add_argument("--max-seconds", type=float, default=300.0)
+    parser.add_argument("--max-seconds", type=float)
     if review:
+        parser.set_defaults(policy="read-only")
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--uncommitted", action="store_true")
         mode.add_argument("--base", metavar="REF")
     else:
         parser.add_argument(
-            "--policy", choices=("read-only", "workspace-auto"), default="read-only"
+            "--policy",
+            choices=("read-only", "workspace-auto"),
+            default="workspace-auto",
+            help="Default workspace-auto permits writes and shell with host permissions. "
+            "Use an OS sandbox or container for isolation.",
         )
-        parser.add_argument("--lsp", choices=("off", "on"), default="off")
-        parser.add_argument(
-            "--check-argv", action="append", help="Unavailable in read-only mode"
-        )
+        parser.add_argument("--lsp", choices=("auto", "off", "on"))
+        parser.add_argument("--objective")
+        parser.add_argument("--token-budget", type=int)
+        parser.add_argument("--max-no-progress-turns", type=int)
+        parser.add_argument("--protect", action="append", metavar="GLOB")
+        parser.add_argument("--artifact", action="append", metavar="RELPATH")
+        parser.add_argument("--check-argv", action="append", metavar="JSON_ARRAY")
+        parser.add_argument("--no-commit", action="store_true")
     return parser
 
 
@@ -81,8 +93,9 @@ def _query(command, args):
 
 
 def _launch(args, review, store):
-    if getattr(args, "check_argv", None):
-        raise ValueError("read-only does not permit --check-argv")
+    policy = get_execution_policy(args.policy)
+    if args.id is not None:
+        valid_exec_id(args.id)
     prompt = _text(args.task_file) if args.task_file is not None else args.prompt
     bundle = None
     if review:
@@ -96,20 +109,51 @@ def _launch(args, review, store):
             "Give file and line references, explain impact, and note any coverage gaps."
         )
         prompt = f"{instructions}\n{prompt or ''}\n\n{bundle.prompt_block}"
+    options = {}
+    if not review:
+        options = dict(
+            lsp=args.lsp or ("auto" if policy.uses_goal else "off"),
+            objective=args.objective or "",
+            token_budget=200000
+            if policy.uses_goal and args.token_budget is None
+            else args.token_budget,
+            max_no_progress_turns=3
+            if policy.uses_goal and args.max_no_progress_turns is None
+            else args.max_no_progress_turns,
+            protect=tuple(args.protect or ()),
+            artifacts=tuple(args.artifact or ()),
+            checks=tuple(
+                JobCheck(json.loads(value)) for value in args.check_argv or ()
+            ),
+            no_commit=args.no_commit,
+        )
     spec = ExecSpec(
         prompt=prompt,
         workspace=str(args.cwd),
-        policy=getattr(args, "policy", "read-only"),
+        policy=policy.name,
         config=args.config,
         model=args.model,
         effort=args.effort,
-        lsp=getattr(args, "lsp", "off"),
         ephemeral=args.ephemeral,
         output_path=args.output,
-        max_seconds=args.max_seconds,
+        max_seconds=args.max_seconds
+        if args.max_seconds is not None
+        else (900.0 if policy.uses_goal else 300.0),
         review_mode=bundle.mode if bundle else None,
         review_base=bundle.base_ref if bundle else None,
+        **options,
     )
+    existing_id = valid_exec_id(args.id) if args.id is not None else None
+    if existing_id is not None and store.paths(existing_id).run_dir.exists():
+        if store.spec(existing_id) != spec:
+            raise ValueError("Exec ID already belongs to a different specification")
+        state = store.status(existing_id)
+        _print(state)
+        return EXIT_CODES.get(state["status"], 1)
+    if policy.requires_workspace_lease and is_locked(
+        workspace_unattended_lock_path(spec.workspace)
+    ):
+        raise LeaseBusy("Another unattended run owns this workspace")
     run_id, created = store.create(spec, args.id)
     if not created:
         state = store.status(run_id)
@@ -121,7 +165,7 @@ def _launch(args, review, store):
     from reuleauxcoder.interfaces.entrypoint.exec import run_exec
 
     with redirect_stdout(sys.stderr):
-        code, handoff = run_exec(store, run_id)
+        code, handoff = run_exec(store, run_id, created)
     if spec.output_path is None:
         _print(handoff)
     return code

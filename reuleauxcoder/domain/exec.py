@@ -1,14 +1,15 @@
-"""Versioned read-only execution contract, independent of unattended goals."""
+"""Versioned execution contract for private read-only and workspace runs."""
 
 from __future__ import annotations
 
 import math
 import re
-from dataclasses import asdict, dataclass
-from pathlib import Path
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from reuleauxcoder.domain.config.models import ApprovalConfig, ApprovalRuleConfig
+from reuleauxcoder.domain.goal import validate_budget
 from reuleauxcoder.domain.jobs import JobCheck
 
 
@@ -51,6 +52,47 @@ READ_ONLY_POLICY = ExecutionPolicy(
     ),
 )
 
+WORKSPACE_AUTO_POLICY = ExecutionPolicy(
+    "workspace-auto",
+    READ_ONLY_POLICY.allowed_tools
+    | {
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "shell",
+        "shell_session",
+        "get_goal",
+        "update_goal",
+    },
+    uses_goal=True,
+    requires_workspace_lease=True,
+)
+
+
+def get_execution_policy(
+    policy_name: str, *, lsp_enabled: bool = False
+) -> ExecutionPolicy:
+    if policy_name == "read-only":
+        return READ_ONLY_POLICY
+    if policy_name != "workspace-auto":
+        raise ValueError(f"Unsupported policy {policy_name!r}")
+    if not lsp_enabled:
+        return WORKSPACE_AUTO_POLICY
+    return replace(
+        WORKSPACE_AUTO_POLICY,
+        allowed_tools=WORKSPACE_AUTO_POLICY.allowed_tools
+        | {"lsp", "lsp_status", "lsp_diagnostics", "lsp_restart"},
+    )
+
+
+def _protect_glob(pattern: str) -> str:
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError("--protect requires a nonempty relative glob")
+    path = PurePosixPath(pattern.replace("\\", "/"))
+    if not path.parts or PureWindowsPath(pattern).anchor or ".." in path.parts:
+        raise ValueError("--protect globs must be relative to the workspace")
+    return path.as_posix()
+
 
 def build_exec_approval_config(policy: ExecutionPolicy) -> ApprovalConfig:
     return ApprovalConfig(
@@ -71,7 +113,7 @@ class ExecSpec:
     config: str | None = None
     model: str | None = None
     effort: str | None = None
-    lsp: str = "off"
+    lsp: Literal["off", "on", "auto"] = "off"
     ephemeral: bool = False
     output_path: str | None = None
     max_seconds: float | None = 300.0
@@ -80,18 +122,43 @@ class ExecSpec:
     review_mode: Literal["uncommitted", "base"] | None = None
     review_base: str | None = None
     version: int = 1
+    objective: str = ""
+    token_budget: int | None = None
+    max_no_progress_turns: int | None = None
+    protect: tuple[str, ...] = ()
+    no_commit: bool = False
 
     def __post_init__(self):
         if type(self.version) is not int or self.version != 1:
             raise ValueError("Unsupported exec specification version")
-        if self.policy != "read-only":
-            raise ValueError(
-                f"Unsupported policy {self.policy!r}. Only read-only is available"
-            )
-        if self.lsp != "off":
-            raise ValueError("read-only requires --lsp off")
-        if self.checks:
-            raise ValueError("read-only does not permit --check-argv")
+        policy = get_execution_policy(self.policy)
+        if not isinstance(self.prompt, str) or not self.prompt.strip():
+            raise ValueError("Task instructions are required")
+        if not isinstance(self.objective, str) or len(self.objective) > 4000:
+            raise ValueError("Objective must be at most 4000 characters")
+        if policy.uses_goal:
+            if self.ephemeral or self.review_mode is not None:
+                raise ValueError("workspace-auto does not permit --ephemeral or review")
+            if self.lsp not in ("auto", "on", "off"):
+                raise ValueError("Invalid --lsp mode")
+            objective = self.objective.strip() or self.prompt.strip()
+            if len(objective) > 4000:
+                raise ValueError("Provide --objective for prompts over 4000 characters")
+            object.__setattr__(self, "objective", objective)
+            validate_budget(self.token_budget)
+        else:
+            if self.lsp != "off":
+                raise ValueError("read-only requires --lsp off")
+            if self.checks or self.token_budget is not None:
+                raise ValueError(
+                    "read-only does not permit --check-argv or --token-budget"
+                )
+        if self.max_no_progress_turns is not None and (
+            type(self.max_no_progress_turns) is not int
+            or self.max_no_progress_turns <= 0
+        ):
+            raise ValueError("--max-no-progress-turns must be a positive integer")
+        object.__setattr__(self, "protect", tuple(map(_protect_glob, self.protect)))
         if self.effort not in (None, "low", "medium", "high"):
             raise ValueError("Invalid reasoning effort")
         if self.max_seconds is not None and (
@@ -100,8 +167,6 @@ class ExecSpec:
             or self.max_seconds <= 0
         ):
             raise ValueError("max_seconds must be positive and finite")
-        if not isinstance(self.prompt, str) or not self.prompt.strip():
-            raise ValueError("Task instructions are required")
         if self.review_mode not in (None, "uncommitted", "base"):
             raise ValueError("Invalid review mode")
         if (self.review_mode == "base") != bool(self.review_base):
@@ -123,6 +188,7 @@ class ExecSpec:
         data = asdict(self)
         data["checks"] = list(data["checks"])
         data["artifacts"] = list(self.artifacts)
+        data["protect"] = list(self.protect)
         return data
 
     @classmethod
