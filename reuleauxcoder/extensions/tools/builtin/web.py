@@ -1,28 +1,31 @@
-"""Web access tools: retrieval (web_fetch) and discovery (web_search).
-
-Both tools are read-only network clients. web_fetch pulls one URL directly;
-web_search queries hosted search providers (Exa / Parallel) through their
-stateless MCP-over-HTTP endpoints, unifies the results into one format, and
-rotates providers per call with failover to the other. API keys are optional
-environment overrides (EXA_API_KEY / PARALLEL_API_KEY) that raise provider
-rate limits; the free tier works without them.
-"""
+"""Read-only URL retrieval and web search with provider rotation and failover."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
-import os
-import socket
 import threading
-from collections.abc import Coroutine
-from contextlib import suppress
-from dataclasses import dataclass, field
-from html.parser import HTMLParser
-from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import Any, TypeVar
-from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
+
+# Explicit aliases preserve existing imports from this module after the split.
+import os as os
+import socket as socket
+from collections.abc import Coroutine as Coroutine
+from contextlib import suppress as suppress
+from dataclasses import dataclass as dataclass, field as field
+from html.parser import HTMLParser as HTMLParser
+from ipaddress import (
+    IPv4Address as IPv4Address,
+    IPv6Address as IPv6Address,
+    ip_address as ip_address,
+)
+from typing import Any as Any, TypeVar as TypeVar
+from urllib.parse import (
+    SplitResult as SplitResult,
+    urljoin,
+    urlsplit as urlsplit,
+    urlunsplit as urlunsplit,
+)
 
 import httpx
 
@@ -31,191 +34,71 @@ from reuleauxcoder.domain.agent.tool_outcome import (
     ToolOutcome,
     ToolOutcomeStatus,
 )
-from reuleauxcoder.domain.cancellation import CancellationSignal
+from reuleauxcoder.domain.cancellation import CancellationSignal as CancellationSignal
 from reuleauxcoder.domain.config.web import WebProxyConfigError
 from reuleauxcoder.extensions.tools.backend import LocalToolBackend, ToolBackend
 from reuleauxcoder.extensions.tools.base import InterruptMode, Tool
+from reuleauxcoder.extensions.tools.builtin._web_extract import (
+    _CANCELLATION_POLL_SECONDS as _CANCELLATION_POLL_SECONDS,
+    _HONEST_USER_AGENT,
+    _RESPONSE_CHUNK_BYTES as _RESPONSE_CHUNK_BYTES,
+    _FetchedResponse,
+    _InvalidWebUrl,
+    _MarkdownExtractor as _MarkdownExtractor,
+    _PrivateNetworkBlocked,
+    _ResponseTooLarge,
+    _T as _T,
+    _TargetResolutionFailed,
+    _TextExtractor as _TextExtractor,
+    _TooManyRedirects,
+    _WebRequestCancelled,
+    _cancelled_failure,
+    _decode_response_body as _decode_response_body,
+    _disabled_failure,
+    _display_url,
+    _failure,
+    _html_to_markdown,
+    _html_to_text,
+    _parse_web_url,
+    _proxy_failure,
+    _read_limited_body,
+    _resolve_host_addresses,
+    _run_interruptible,
+    _safe_http_error,
+    _success,
+    _validate_connected_peer,
+    _validate_network_target,
+)
+from reuleauxcoder.extensions.tools.builtin._web_search import (
+    _EXA_MCP_URL,
+    _MAX_SEARCH_RESPONSE_BYTES as _MAX_SEARCH_RESPONSE_BYTES,
+    _PARALLEL_MCP_URL,
+    _SEARCH_TIMEOUT,
+    _SearchHit,
+    _format_hits,
+    _mcp_result_text as _mcp_result_text,
+    _parse_exa_hits as _parse_exa_hits,
+    _parse_parallel_hits as _parse_parallel_hits,
+    _safe_provider_error,
+    _search_exa as _request_exa,
+    _search_parallel as _request_parallel,
+    _sse_data_items as _sse_data_items,
+)
 from reuleauxcoder.infrastructure.web_client import WebClient
 
 _FETCH_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
-_HONEST_USER_AGENT = "reuleauxcoder-web/0.1"
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
-_MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
-_RESPONSE_CHUNK_BYTES = 64 * 1024
-_CANCELLATION_POLL_SECONDS = 0.05
 _DEFAULT_FETCH_TIMEOUT = 30.0
 _MAX_FETCH_TIMEOUT = 120.0
-_SEARCH_TIMEOUT = 25.0
 _MAX_REDIRECTS = 20
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_EXA_MCP_URL = "https://mcp.exa.ai/mcp"
-_PARALLEL_MCP_URL = "https://search.parallel.ai/mcp"
 _PROVIDERS = ("exa", "parallel")
 
 _rotation_lock = threading.Lock()
 _rotation_counter = 0
-_T = TypeVar("_T")
-
-
-class _ResponseTooLarge(ValueError):
-    """Raised as soon as a streamed response crosses its decoded-byte limit."""
-
-
-class _WebRequestCancelled(Exception):
-    """Raised after the active HTTP task has acknowledged cancellation."""
-
-
-class _InvalidWebUrl(ValueError):
-    """Raised when a requested or redirected URL cannot be fetched safely."""
-
-
-class _PrivateNetworkBlocked(ValueError):
-    """Raised when public-only mode encounters a non-global target."""
-
-    def __init__(self, url: str) -> None:
-        self.url = url
-        super().__init__("private or non-global network target blocked")
-
-
-class _TargetResolutionFailed(ValueError):
-    """Raised when public-only mode cannot resolve a target for validation."""
-
-
-class _TooManyRedirects(ValueError):
-    """Raised when a fetch exceeds its finite redirect budget."""
-
-
-@dataclass(frozen=True)
-class _FetchedResponse:
-    status_code: int
-    headers: httpx.Headers
-    body: bytes
-    encoding: str | None
-    url: str
-
-
-def _success(
-    summary: str,
-    content: str,
-    **metadata: object,
-) -> ToolOutcome:
-    return ToolOutcome(
-        status=ToolOutcomeStatus.SUCCEEDED,
-        summary=summary,
-        content=content,
-        metadata=metadata,
-    )
-
-
-def _failure(
-    summary: str,
-    content: str,
-    *,
-    code: str,
-    status: ToolOutcomeStatus = ToolOutcomeStatus.FAILED,
-    error_kind: ToolErrorKind = ToolErrorKind.EXECUTION,
-    **metadata: object,
-) -> ToolOutcome:
-    return ToolOutcome(
-        status=status,
-        summary=summary,
-        content=content,
-        error_kind=error_kind,
-        metadata={"web_error_code": code, **metadata},
-    )
-
-
-def _safe_http_error(error: httpx.HTTPError, *, timeout: float) -> str:
-    if isinstance(error, httpx.HTTPStatusError):
-        response = error.response
-        phrase = response.reason_phrase.strip()
-        suffix = f" {phrase}" if phrase else ""
-        return f"HTTP {response.status_code}{suffix}"
-    if isinstance(error, httpx.TimeoutException):
-        return f"timed out after {timeout:g}s"
-    return f"network transport failed ({type(error).__name__})"
-
-
-def _safe_provider_error(error: Exception) -> str:
-    if isinstance(error, _ResponseTooLarge):
-        return "response exceeded the 2 MiB limit"
-    if isinstance(error, httpx.HTTPError):
-        return _safe_http_error(error, timeout=_SEARCH_TIMEOUT)
-    if isinstance(error, json.JSONDecodeError):
-        return "provider returned invalid JSON"
-    if isinstance(error, ValueError):
-        return "provider returned an invalid response"
-    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
-        return f"timed out after {_SEARCH_TIMEOUT:g}s"
-    return f"provider request failed ({type(error).__name__})"
-
-
-async def _run_interruptible(
-    coroutine: Coroutine[Any, Any, _T],
-    *,
-    cancellation: CancellationSignal | None,
-    timeout: float | None,
-) -> _T:
-    task = asyncio.create_task(coroutine)
-    loop = asyncio.get_running_loop()
-    deadline = None if timeout is None else loop.time() + timeout
-    try:
-        while True:
-            if task.done():
-                return task.result()
-            if cancellation is not None and cancellation.is_set():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-                raise _WebRequestCancelled
-
-            wait_seconds = _CANCELLATION_POLL_SECONDS
-            if deadline is not None:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await task
-                    raise TimeoutError
-                wait_seconds = min(wait_seconds, remaining)
-
-            done, _ = await asyncio.wait({task}, timeout=wait_seconds)
-            if task in done:
-                return task.result()
-    finally:
-        if not task.done():
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-
-
-async def _read_limited_body(
-    response: httpx.Response,
-    *,
-    max_bytes: int,
-) -> bytes:
-    content_length = response.headers.get("content-length")
-    if content_length:
-        try:
-            declared_length = int(content_length)
-        except ValueError:
-            declared_length = None
-        if declared_length is not None and declared_length > max_bytes:
-            raise _ResponseTooLarge
-
-    body = bytearray()
-    async for chunk in response.aiter_bytes(chunk_size=_RESPONSE_CHUNK_BYTES):
-        if len(body) + len(chunk) > max_bytes:
-            raise _ResponseTooLarge
-        body.extend(chunk)
-    return bytes(body)
-
-
-def _decode_response_body(response: httpx.Response, body: bytes) -> str:
-    return body.decode(response.encoding or "utf-8", errors="replace")
 
 
 def _web_settings(tool: Tool) -> tuple[bool, str, bool, str]:
@@ -223,112 +106,8 @@ def _web_settings(tool: Tool) -> tuple[bool, str, bool, str]:
     enabled = bool(getattr(config, "web_enabled", True))
     provider = str(getattr(config, "web_search_provider", "auto"))
     allow_private_networks = bool(getattr(config, "web_allow_private_networks", True))
-    return (
-        enabled,
-        provider,
-        allow_private_networks,
-        getattr(config, "web_proxy", "env"),
-    )
-
-
-def _proxy_failure(error: WebProxyConfigError) -> ToolOutcome:
-    return _failure(
-        "Invalid web proxy configuration", str(error), code="proxy_configuration"
-    )
-
-
-def _parse_web_url(url: str) -> SplitResult:
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port
-    except ValueError as error:
-        raise _InvalidWebUrl("URL contains an invalid host or port") from error
-    if parsed.scheme.lower() not in {"http", "https"}:
-        raise _InvalidWebUrl("URL scheme must be http or https")
-    if not parsed.hostname:
-        raise _InvalidWebUrl("URL must include a hostname")
-    if any(character.isspace() for character in parsed.hostname):
-        raise _InvalidWebUrl("URL hostname cannot contain whitespace")
-    if port is not None and not 1 <= port <= 65535:
-        raise _InvalidWebUrl("URL port must be between 1 and 65535")
-    return parsed
-
-
-def _display_url(url: str) -> str:
-    """Return a diagnostic URL without credentials, query values, or fragments."""
-    try:
-        parsed = _parse_web_url(url)
-    except _InvalidWebUrl:
-        return "<invalid URL>"
-    host = parsed.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    netloc = f"{host}:{port}" if port is not None else host
-    safe = urlunsplit((parsed.scheme.lower(), netloc, parsed.path or "/", "", ""))
-    return safe + ("?<redacted>" if parsed.query else "")
-
-
-async def _resolve_host_addresses(
-    host: str,
-    port: int,
-) -> tuple[IPv4Address | IPv6Address, ...]:
-    try:
-        literal = ip_address(host)
-    except ValueError:
-        try:
-            records = await asyncio.get_running_loop().getaddrinfo(
-                host,
-                port,
-                type=socket.SOCK_STREAM,
-            )
-        except OSError as error:
-            raise _TargetResolutionFailed("target hostname could not be resolved") from error
-        addresses: set[IPv4Address | IPv6Address] = set()
-        for record in records:
-            value = str(record[4][0]).split("%", 1)[0]
-            try:
-                addresses.add(ip_address(value))
-            except ValueError:
-                continue
-        if not addresses:
-            raise _TargetResolutionFailed(
-                "target hostname did not resolve to an IP address"
-            )
-        return tuple(addresses)
-    return (literal,)
-
-
-async def _validate_network_target(url: str, *, allow_private: bool) -> None:
-    parsed = _parse_web_url(url)
-    if allow_private:
-        return
-    host = parsed.hostname or ""
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-    addresses = await _resolve_host_addresses(host, port)
-    if any(not address.is_global for address in addresses):
-        raise _PrivateNetworkBlocked(url)
-
-
-def _validate_connected_peer(response: httpx.Response, *, allow_private: bool) -> None:
-    if allow_private:
-        return
-    stream = response.extensions.get("network_stream")
-    get_extra_info = getattr(stream, "get_extra_info", None)
-    if not callable(get_extra_info):
-        return
-    peer = get_extra_info("server_addr")
-    if not isinstance(peer, tuple) or not peer:
-        return
-    try:
-        address = ip_address(str(peer[0]).split("%", 1)[0])
-    except ValueError:
-        return
-    if not address.is_global:
-        raise _PrivateNetworkBlocked(str(response.request.url))
+    proxy = getattr(config, "web_proxy", "env")
+    return enabled, provider, allow_private_networks, proxy
 
 
 def _provider_order(preference: str) -> list[str]:
@@ -342,390 +121,17 @@ def _provider_order(preference: str) -> list[str]:
     return [*_PROVIDERS[start:], *_PROVIDERS[:start]]
 
 
-class _MarkdownExtractor(HTMLParser):
-    """Minimal HTML-to-Markdown extraction for fetched pages."""
-
-    _SKIP_TAGS = {
-        "script",
-        "style",
-        "noscript",
-        "iframe",
-        "object",
-        "embed",
-        "template",
-        "svg",
-    }
-    _HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
-    _BLOCK_TAGS = {
-        "p",
-        "div",
-        "section",
-        "article",
-        "header",
-        "footer",
-        "main",
-        "aside",
-        "blockquote",
-        "pre",
-        "tr",
-        "table",
-        "ul",
-        "ol",
-        "hr",
-    }
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._parts: list[str] = []
-        self._skip_depth = 0
-        self._heading_level = 0
-        self._link_href: str | None = None
-        self._link_text: list[str] = []
-
-    def _emit(self, text: str) -> None:
-        if self._link_href is not None:
-            self._link_text.append(text)
-        else:
-            self._parts.append(text)
-
-    def _newline(self, count: int = 2) -> None:
-        self._emit("\n" * count)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
-            return
-        if self._skip_depth:
-            return
-        if tag in self._HEADING_TAGS:
-            self._heading_level = int(tag[1])
-            self._newline()
-            self._emit("#" * self._heading_level + " ")
-        elif tag in self._BLOCK_TAGS or tag == "br":
-            self._newline(1 if tag == "br" else 2)
-        elif tag == "li":
-            self._newline(1)
-            self._emit("- ")
-        elif tag == "a":
-            href = dict(attrs).get("href")
-            if href and href.startswith(("http://", "https://")):
-                self._link_href = href
-                self._link_text = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP_TAGS:
-            if self._skip_depth:
-                self._skip_depth -= 1
-            return
-        if self._skip_depth:
-            return
-        if tag in self._HEADING_TAGS:
-            self._heading_level = 0
-            self._newline()
-        elif tag in self._BLOCK_TAGS:
-            self._newline()
-        elif tag == "a" and self._link_href is not None:
-            text = "".join(self._link_text).strip()
-            if text:
-                self._parts.append(f"[{text}]({self._link_href})")
-            else:
-                self._parts.append(self._link_href)
-            self._link_href = None
-            self._link_text = []
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth:
-            return
-        text = " ".join(data.split())
-        if text:
-            self._emit(text + " ")
-
-    def markdown(self) -> str:
-        lines = [line.strip() for line in "".join(self._parts).split("\n")]
-        compacted: list[str] = []
-        for line in lines:
-            if line or (compacted and compacted[-1]):
-                compacted.append(line)
-        return "\n".join(compacted).strip()
-
-
-def _html_to_markdown(html_text: str) -> str:
-    parser = _MarkdownExtractor()
-    parser.feed(html_text)
-    parser.close()
-    return parser.markdown()
-
-
-class _TextExtractor(HTMLParser):
-    """Tag-free HTML extraction that does not emit Markdown syntax."""
-
-    _SKIP_TAGS = _MarkdownExtractor._SKIP_TAGS
-    _BLOCK_TAGS = (
-        _MarkdownExtractor._BLOCK_TAGS
-        | _MarkdownExtractor._HEADING_TAGS
-        | {"li", "br"}
-    )
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self._parts: list[str] = []
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
-        if tag in self._SKIP_TAGS:
-            self._skip_depth += 1
-            return
-        if not self._skip_depth and tag in self._BLOCK_TAGS:
-            self._parts.append("\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP_TAGS:
-            if self._skip_depth:
-                self._skip_depth -= 1
-            return
-        if not self._skip_depth and tag in self._BLOCK_TAGS:
-            self._parts.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if self._skip_depth:
-            return
-        text = " ".join(data.split())
-        if text:
-            self._parts.append(text + " ")
-
-    def text(self) -> str:
-        lines = [
-            " ".join(line.split())
-            for line in "".join(self._parts).splitlines()
-        ]
-        return "\n".join(line for line in lines if line).strip()
-
-
-def _html_to_text(html_text: str) -> str:
-    parser = _TextExtractor()
-    parser.feed(html_text)
-    parser.close()
-    return parser.text()
-
-
-def _sse_data_items(body: str) -> list[str]:
-    items: list[str] = []
-    data_lines: list[str] = []
-
-    def flush() -> None:
-        if data_lines:
-            items.append("\n".join(data_lines))
-            data_lines.clear()
-
-    for line in body.splitlines():
-        if not line:
-            flush()
-            continue
-        if line.startswith(":"):
-            continue
-        if line == "data":
-            data_lines.append("")
-        elif line.startswith("data:"):
-            value = line[len("data:") :]
-            data_lines.append(value[1:] if value.startswith(" ") else value)
-    flush()
-    return items
-
-
-def _mcp_result_text(body: str) -> str:
-    """Extract the matching text result from a JSON or SSE MCP response."""
-    trimmed = body.strip()
-    if trimmed.startswith("{"):
-        candidates = [trimmed]
-    else:
-        candidates = _sse_data_items(body)
-
-    parsed_payload = False
-    last_json_error: json.JSONDecodeError | None = None
-    for candidate in candidates:
-        if not candidate.strip() or candidate.strip() == "[DONE]":
-            continue
-        try:
-            payload = json.loads(candidate)
-        except json.JSONDecodeError as error:
-            last_json_error = error
-            continue
-        if not isinstance(payload, dict):
-            continue
-        parsed_payload = True
-        if payload.get("id") not in {None, 1}:
-            continue
-        if payload.get("error") is not None:
-            raise ValueError("search provider returned a JSON-RPC error")
-        result = payload.get("result")
-        if not isinstance(result, dict):
-            continue
-        for item in result.get("content") or []:
-            if (
-                isinstance(item, dict)
-                and item.get("type") == "text"
-                and item.get("text")
-            ):
-                return str(item["text"])
-    if not parsed_payload:
-        if last_json_error is not None:
-            raise last_json_error
-        raise ValueError("search provider returned an unrecognized response")
-    raise ValueError("search provider returned no text content")
-
-
-@dataclass(frozen=True)
-class _SearchHit:
-    title: str
-    url: str
-    published: str | None = None
-    excerpts: tuple[str, ...] = field(default=())
-
-
-def _parse_exa_hits(text: str) -> list[_SearchHit]:
-    hits: list[dict[str, Any]] = []
-    current: dict[str, Any] | None = None
-    for line in text.splitlines():
-        if line.startswith("Title: "):
-            current = {
-                "title": line[len("Title: ") :].strip(),
-                "url": "",
-                "published": None,
-                "excerpts": [],
-            }
-            hits.append(current)
-        elif current is None:
-            continue
-        elif line.startswith("URL: "):
-            current["url"] = line[len("URL: ") :].strip()
-        elif line.startswith("Published: "):
-            published = line[len("Published: ") :].strip()
-            current["published"] = None if published in {"", "N/A"} else published
-        elif line.startswith(("Author: ", "Highlights:")):
-            continue
-        elif line.strip():
-            current["excerpts"].append(line.strip())
-    return [
-        _SearchHit(
-            title=str(hit["title"]),
-            url=str(hit["url"]),
-            published=hit["published"],
-            excerpts=tuple(hit["excerpts"][:3]),
-        )
-        for hit in hits
-        if hit["url"]
-    ]
-
-
-def _parse_parallel_hits(text: str) -> list[_SearchHit]:
-    data = json.loads(text)
-    hits: list[_SearchHit] = []
-    for item in data.get("results") or []:
-        if not isinstance(item, dict) or not item.get("url"):
-            continue
-        hits.append(
-            _SearchHit(
-                title=str(item.get("title") or item["url"]),
-                url=str(item["url"]),
-                published=item.get("publish_date") or None,
-                excerpts=tuple(
-                    str(excerpt) for excerpt in (item.get("excerpts") or [])[:3]
-                ),
-            )
-        )
-    return hits
-
-
+# Keep the three-argument provider hooks and look up endpoints at call time.
 async def _search_exa(
     client: WebClient, query: str, num_results: int
 ) -> list[_SearchHit]:
-    api_key = os.environ.get("EXA_API_KEY", "").strip()
-    request = client.stream(
-        "POST",
-        _EXA_MCP_URL,
-        params={"exaApiKey": api_key} if api_key else None,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "web_search_exa",
-                "arguments": {
-                    "query": query,
-                    "numResults": num_results,
-                    "type": "auto",
-                    "livecrawl": "fallback",
-                },
-            },
-        },
-        headers={"Accept": "application/json, text/event-stream"},
-        timeout=_SEARCH_TIMEOUT,
-    )
-    async with request as response:
-        response.raise_for_status()
-        body = await _read_limited_body(
-            response,
-            max_bytes=_MAX_SEARCH_RESPONSE_BYTES,
-        )
-        return _parse_exa_hits(_mcp_result_text(_decode_response_body(response, body)))
+    return await _request_exa(client, query, num_results, url=_EXA_MCP_URL)
 
 
 async def _search_parallel(
     client: WebClient, query: str, num_results: int
 ) -> list[_SearchHit]:
-    headers = {
-        "Accept": "application/json, text/event-stream",
-        "User-Agent": _HONEST_USER_AGENT,
-    }
-    api_key = os.environ.get("PARALLEL_API_KEY", "").strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    request = client.stream(
-        "POST",
-        _PARALLEL_MCP_URL,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "web_search",
-                "arguments": {
-                    "objective": query,
-                    "search_queries": [query],
-                },
-            },
-        },
-        headers=headers,
-        timeout=_SEARCH_TIMEOUT,
-    )
-    async with request as response:
-        response.raise_for_status()
-        body = await _read_limited_body(
-            response,
-            max_bytes=_MAX_SEARCH_RESPONSE_BYTES,
-        )
-        return _parse_parallel_hits(
-            _mcp_result_text(_decode_response_body(response, body))
-        )[:num_results]
-
-
-def _format_hits(hits: list[_SearchHit], provider: str, query: str) -> str:
-    if not hits:
-        return (
-            f"No search results found for {query!r} (provider: {provider}). "
-            "Try a different query."
-        )
-    lines = [f"Search results for {query!r} (provider: {provider}):", ""]
-    for index, hit in enumerate(hits, 1):
-        lines.append(f"{index}. {hit.title}")
-        lines.append(f"   URL: {hit.url}")
-        if hit.published:
-            lines.append(f"   Published: {hit.published}")
-        for excerpt in hit.excerpts:
-            lines.append(f"   > {excerpt}")
-        lines.append("")
-    return "\n".join(lines).strip()
+    return await _request_parallel(client, query, num_results, url=_PARALLEL_MCP_URL)
 
 
 class WebFetchTool(Tool):
@@ -790,17 +196,8 @@ class WebFetchTool(Tool):
     ) -> ToolOutcome:
         enabled, _, allow_private_networks, proxy = _web_settings(self)
         if not enabled:
-            return _failure(
-                "Web access disabled",
-                "Web access is disabled by configuration (web_enabled=false); "
-                "ask the user to enable it before retrying.",
-                code="disabled",
-                status=ToolOutcomeStatus.DENIED,
-                error_kind=ToolErrorKind.DENIED,
-            )
-        seconds = (
-            float(timeout) if timeout is not None else _DEFAULT_FETCH_TIMEOUT
-        )
+            return _disabled_failure()
+        seconds = float(timeout) if timeout is not None else _DEFAULT_FETCH_TIMEOUT
         if not math.isfinite(seconds) or not 1 <= seconds <= _MAX_FETCH_TIMEOUT:
             return _failure(
                 "Invalid web fetch timeout",
@@ -853,13 +250,7 @@ class WebFetchTool(Tool):
         except WebProxyConfigError as error:
             return _proxy_failure(error)
         except _WebRequestCancelled:
-            return _failure(
-                "Web fetch cancelled",
-                "Web fetch was cancelled before completion.",
-                code="cancelled",
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
+            return _cancelled_failure("Web fetch")
         except (TimeoutError, asyncio.TimeoutError):
             return _failure(
                 "Web fetch timed out",
@@ -1037,6 +428,7 @@ class WebFetchTool(Tool):
             await _validate_network_target(
                 current_url,
                 allow_private=allow_private_networks,
+                resolve=_resolve_host_addresses,
             )
             response = await cls._fetch_once(
                 client,
@@ -1099,14 +491,7 @@ class WebSearchTool(Tool):
     ) -> ToolOutcome:
         enabled, preference, _, proxy = _web_settings(self)
         if not enabled:
-            return _failure(
-                "Web access disabled",
-                "Web access is disabled by configuration (web_enabled=false); "
-                "ask the user to enable it before retrying.",
-                code="disabled",
-                status=ToolOutcomeStatus.DENIED,
-                error_kind=ToolErrorKind.DENIED,
-            )
+            return _disabled_failure()
         providers = _provider_order(preference)
         try:
             return asyncio.run(
@@ -1119,13 +504,7 @@ class WebSearchTool(Tool):
         except WebProxyConfigError as error:
             return _proxy_failure(error)
         except _WebRequestCancelled:
-            return _failure(
-                "Web search cancelled",
-                "Web search was cancelled before completion.",
-                code="cancelled",
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
+            return _cancelled_failure("Web search")
 
     @staticmethod
     async def _execute_async(
