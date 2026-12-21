@@ -69,6 +69,10 @@ _VALID_TRUNCATION_STRATEGIES = frozenset(
 )
 
 
+class InvalidPreflightResult(RuntimeError):
+    pass
+
+
 class InvalidAfterToolPrimaryOutcomeTransition(RuntimeError):
     pass
 
@@ -666,6 +670,49 @@ def _with_failure_facts(
         if replace_existing or _safe_metadata_fact(metadata, key) is None:
             metadata[key] = default
     return replace(outcome, metadata=MappingProxyType(metadata))
+
+
+def _validated_preflight_failure(value: object) -> ToolOutcome | None:
+    if value is None:
+        return None
+    if not isinstance(value, ToolOutcome):
+        raise InvalidPreflightResult
+    try:
+        normalized = _normalize_tool_outcome(value)
+    except Exception:
+        raise InvalidPreflightResult from None
+    if normalized.success:
+        raise InvalidPreflightResult
+    return normalized
+
+
+def _with_pre_effect_facts(
+    outcome: ToolOutcome,
+    *,
+    phase: str,
+    error_type: str,
+) -> ToolOutcome:
+    fact = (
+        "Tool execution stopped before effects began "
+        f"(phase={phase}, error_type={error_type}, effect_state=not_started)."
+    )
+    return _with_failure_facts(
+        outcome.with_model_projection(
+            f"{fact}\n\n{outcome.model_text}",
+            truncation=outcome.truncation,
+            archive_reference=outcome.archive_reference,
+        ),
+        phase=phase,
+        error_type=error_type,
+        effect_state="not_started",
+        completion_state="not_started",
+        retry_safety=(
+            "do_not_retry_automatically"
+            if outcome.status is ToolOutcomeStatus.DENIED
+            else "safe_to_retry"
+        ),
+        replace_existing=True,
+    )
 
 
 def _cancelled_before_outcome(
