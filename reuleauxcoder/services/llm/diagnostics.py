@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from reuleauxcoder.infrastructure.fs.paths import get_diagnostics_dir
 from reuleauxcoder.domain.images import content_text
+from reuleauxcoder.domain.llm.models import LLMResponse
 
 
 MAX_SNAPSHOT_MESSAGES = 10
@@ -47,6 +48,89 @@ def snapshot_messages(
             item["tool_calls"] = msg.get("tool_calls")
         snapshot.append(item)
     return snapshot
+
+
+class _TraceSettings(Protocol):
+    model: str
+    base_url: str | None
+    request_mode: str
+    reasoning_replay_mode: str | None
+    thinking_enabled: bool | None
+    preserve_reasoning_content: bool
+    last_dispatched_request: dict[str, Any] | None
+
+
+def build_debug_trace(
+    *,
+    settings: _TraceSettings,
+    session_id: str | None,
+    trace_id: str | None,
+    params: dict[str, Any],
+    stream_options_enabled: bool,
+    raw_messages: list[dict],
+    messages: list[dict],
+    events: list[dict[str, Any]],
+    response: LLMResponse,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Snapshot the dispatched request and streamed response before response hooks."""
+    reasoning_received = bool(response.reasoning_content)
+    reasoning_stream_chunks = sum(
+        1 for ev in events if ev.get("type") == "reasoning"
+    )
+    return {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "session_id": session_id,
+        "trace_id": trace_id,
+        "model": settings.model,
+        "base_url": settings.base_url,
+        "request": {
+            "request_mode": settings.request_mode,
+            "temperature": params.get("temperature"),
+            "max_tokens": params.get("max_tokens"),
+            "stream": params.get("stream"),
+            "stream_options": params.get("stream_options"),
+            "stream_options_enabled": stream_options_enabled,
+            "tool_count": len(params.get("tools") or []),
+            "reasoning_effort": params.get("reasoning_effort"),
+            "reasoning_replay_mode": settings.reasoning_replay_mode or "none",
+            "thinking_enabled": settings.thinking_enabled,
+            "thinking_type": ((params.get("extra_body") or {}).get("thinking") or {}).get("type"),
+            "preserve_reasoning_content": settings.preserve_reasoning_content,
+        },
+        # Credential-free, hook-transformed request exactly as it
+        # was handed to the provider adapter. This is
+        # intentionally debug-only and never embedded in the
+        # append-only session ledger.
+        "dispatched_request": settings.last_dispatched_request,
+        "messages": {
+            "raw_count": len(raw_messages),
+            "sanitized_count": len(messages),
+            "raw_tail": snapshot_messages(raw_messages),
+            "sanitized_tail": snapshot_messages(messages),
+        },
+        "stream": {
+            "event_count": len(events),
+            "reasoning_chunks": reasoning_stream_chunks,
+            "events": events,
+        },
+        "response": {
+            "content": response.content or "",
+            "reasoning_content": response.reasoning_content or "",
+            "reasoning_received": reasoning_received,
+            "reasoning_chars": len(response.reasoning_content or ""),
+            "tool_calls": [
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                for tc in response.tool_calls
+            ],
+            "usage": {
+                "prompt_tokens": response.prompt_tokens,
+                "completion_tokens": response.completion_tokens,
+                "cached_input_tokens": response.cached_input_tokens,
+            },
+        },
+        "metadata": dict(metadata),
+    }
 
 
 def persist_llm_error_diagnostic(

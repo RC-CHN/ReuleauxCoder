@@ -1,11 +1,12 @@
 """LLM client - wraps OpenAI-compatible APIs."""
 
 import json
-import queue
+import queue as queue
 import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional, cast
 from urllib.parse import urlparse
@@ -32,16 +33,20 @@ from reuleauxcoder.domain.hooks.types import (
 )
 from reuleauxcoder.domain.llm.context_messages import normalize_provider_message_roles
 from reuleauxcoder.domain.llm.errors import (
-    INCOMPLETE_FINISH_REASONS, ContextWindowExceeded, IncompleteModelResponse,
-    LLMRequestCancelled, LLMRequestDeferred,
+    INCOMPLETE_FINISH_REASONS as INCOMPLETE_FINISH_REASONS,
+    ContextWindowExceeded,
+    IncompleteModelResponse,
+    LLMRequestCancelled,
+    LLMRequestDeferred,
 )
-from reuleauxcoder.domain.llm.models import ToolCall, LLMResponse
+from reuleauxcoder.domain.llm.models import ToolCall as ToolCall, LLMResponse
 from reuleauxcoder.domain.runtime.performance import RuntimePerformanceMonitor
 from reuleauxcoder.infrastructure.fs.paths import get_diagnostics_dir
 from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 from reuleauxcoder.services.llm.diagnostics import (
+    build_debug_trace,
     persist_llm_error_diagnostic,
-    snapshot_messages,
+    snapshot_messages as snapshot_messages,
 )
 from reuleauxcoder.services.llm.sanitizer import (
     DEFAULT_REASONING_REPLAY_PLACEHOLDER,
@@ -58,264 +63,29 @@ from reuleauxcoder.services.llm.providers import (
     normalize_request_mode,
     is_context_window_error,
 )
+from reuleauxcoder.services.llm.streaming import (
+    ChatStreamState,
+    LLMDispatchCallbackError,
+    LLMToolArgumentsError,
+    _CANCELLATION_POLL_SECONDS,
+    _cancellable_stream_open,
+    _safe_exception_type,
+    _stream_options_unsupported,
+    consume_chat_stream,
+    # Compatibility re-exports for callers importing helpers through client.py.
+    MAX_DEBUG_STREAM_EVENTS as MAX_DEBUG_STREAM_EVENTS,
+    _STREAM_DONE as _STREAM_DONE,
+    _STREAM_QUEUE_MAXSIZE as _STREAM_QUEUE_MAXSIZE,
+    _cancellable_stream_chunks as _cancellable_stream_chunks,
+    _close_stream as _close_stream,
+    _close_stream_detached as _close_stream_detached,
+    _extract_stream_event as _extract_stream_event,
+    _parse_tool_arguments as _parse_tool_arguments,
+    _reject_non_finite_json as _reject_non_finite_json,
+)
 
 
-MAX_DEBUG_STREAM_EVENTS = 200
 LLM_MAX_ATTEMPTS = 3
-
-
-class LLMDispatchCallbackError(RuntimeError):
-    """Safe terminal failure raised before a provider request is dispatched."""
-
-    phase = "dispatch_callback"
-
-    def __init__(self, *, error_type: str) -> None:
-        self.error_type = error_type
-        super().__init__(
-            "LLM request failed before provider dispatch "
-            f"(phase={self.phase}, error_type={error_type})"
-        )
-
-
-class LLMToolArgumentsError(RuntimeError):
-    """Safe terminal failure for malformed provider tool arguments."""
-
-    phase = "response_parse"
-
-    def __init__(
-        self,
-        *,
-        code: str,
-        error_type: str,
-        tool_call_index: int,
-    ) -> None:
-        self.code = code
-        self.error_type = error_type
-        self.tool_call_index = tool_call_index
-        super().__init__(
-            "LLM response contained invalid tool arguments "
-            f"(phase={self.phase}, code={code}, error_type={error_type}, "
-            f"tool_call_index={tool_call_index})"
-        )
-
-
-_STREAM_DONE = object()
-_STREAM_QUEUE_MAXSIZE = 256
-_CANCELLATION_POLL_SECONDS = 0.05
-
-
-def _safe_exception_type(error: BaseException) -> str:
-    """Return a bounded type fact without rendering exception-controlled text."""
-    name = type(error).__name__
-    if (
-        not name
-        or len(name) > 64
-        or not name.isascii()
-        or not name.replace("_", "").isalnum()
-    ):
-        return "Exception"
-    return name
-
-
-def _reject_non_finite_json(_value: str) -> None:
-    raise ValueError("non-finite JSON number")
-
-
-def _parse_tool_arguments(
-    raw_arguments: object,
-) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Parse one provider payload without retaining exception-controlled text."""
-    if not isinstance(raw_arguments, str):
-        return None, "invalid_tool_arguments_type", "TypeError"
-    try:
-        arguments = json.loads(
-            raw_arguments,
-            parse_constant=_reject_non_finite_json,
-        )
-    except json.JSONDecodeError:
-        return None, "invalid_tool_arguments_json", "JSONDecodeError"
-    except (RecursionError, TypeError, ValueError) as error:
-        return None, "invalid_tool_arguments_json", _safe_exception_type(error)
-    if not isinstance(arguments, dict):
-        return None, "invalid_tool_arguments_shape", "TypeError"
-    return arguments, None, None
-
-
-def _stream_options_unsupported(error: BaseException) -> bool:
-    """Recognize an explicit provider rejection of the optional usage extension."""
-    status = getattr(error, "status_code", None)
-    if status not in {400, 422}:
-        return False
-    text = str(error).lower()
-    mentions_option = "stream_options" in text or "include_usage" in text
-    rejection = any(
-        marker in text
-        for marker in (
-            "unsupported",
-            "unknown",
-            "unrecognized",
-            "extra field",
-            "not permitted",
-            "invalid",
-        )
-    )
-    return mentions_option and rejection
-
-
-def _close_stream(stream) -> None:
-    """Best-effort close for an SDK stream."""
-    close = getattr(stream, "close", None)
-    if not callable(close):
-        return
-    try:
-        close()
-    except Exception:
-        # Closing an abandoned response is cleanup only.  In particular, a
-        # provider transport must not turn cancellation into another failure.
-        pass
-
-
-def _close_stream_detached(stream) -> None:
-    """Release a provider stream without holding up the cancelling turn."""
-    threading.Thread(
-        target=_close_stream,
-        args=(stream,),
-        name="rcoder-llm-close",
-        daemon=True,
-    ).start()
-
-
-def _cancellable_stream_open(
-    call: Callable[[], Any], cancellation_event: CancellationSignal | None
-) -> Any:
-    """Open a stream while allowing its foreground consumer to be dropped.
-
-    OpenAI-compatible clients perform connection setup synchronously.  Once a
-    request is in that call there is no portable way to abort every supported
-    transport.  Keep the provider call in a daemon thread and transfer stream
-    ownership only while the foreground turn is still interested in it.  A
-    late stream is closed by that worker and otherwise discarded.
-    """
-    if cancellation_event is None:
-        return call()
-
-    ready = threading.Condition()
-    state: dict[str, Any] = {
-        "abandoned": False,
-        "done": False,
-        "succeeded": False,
-        "value": None,
-    }
-
-    def open_stream() -> None:
-        try:
-            value = call()
-            succeeded = True
-        except BaseException as exc:
-            value = exc
-            succeeded = False
-
-        with ready:
-            if state["abandoned"]:
-                abandoned_stream = value if succeeded else None
-            else:
-                state.update(done=True, succeeded=succeeded, value=value)
-                abandoned_stream = None
-                ready.notify()
-
-        # This is already the detached provider worker, so a slow close cannot
-        # delay the cancelled foreground turn.
-        if abandoned_stream is not None:
-            _close_stream(abandoned_stream)
-
-    threading.Thread(
-        target=open_stream,
-        name="rcoder-llm-open",
-        daemon=True,
-    ).start()
-
-    abandoned_stream = None
-    with ready:
-        while True:
-            # Cancellation wins over a response that becomes ready at the same
-            # boundary.  That is the drop-consumer behavior expected by Ctrl+C.
-            if cancellation_event.is_set():
-                state["abandoned"] = True
-                if state["done"] and state["succeeded"]:
-                    abandoned_stream = state["value"]
-                break
-            if state["done"]:
-                if state["succeeded"]:
-                    return state["value"]
-                raise state["value"]
-            ready.wait(timeout=_CANCELLATION_POLL_SECONDS)
-
-    if abandoned_stream is not None:
-        _close_stream_detached(abandoned_stream)
-    raise LLMRequestCancelled("LLM request cancelled during dispatch")
-
-
-def _cancellable_stream_chunks(stream, cancellation_event):
-    """Yield stream chunks; abort promptly on cancel even between chunks.
-
-    The SDK stream blocks on socket reads, so a cancel that lands while the
-    model is silent (long thinking, slow first chunk) would otherwise wait
-    for the next chunk. A producer thread feeds a bounded queue instead; the
-    consumer polls with a short timeout, signals the producer to stop, and
-    raises as soon as cancellation is observed. Stream cleanup is detached on
-    cancellation so a slow provider close cannot hold up the turn. The
-    bounded queue back-pressures the producer so a slow consumer cannot
-    accumulate unbounded chunks, and the stop event lets the producer exit
-    even if the underlying iterator never responds to close().
-    """
-    if cancellation_event is None:
-        yield from stream
-        return
-    items: queue.Queue = queue.Queue(maxsize=_STREAM_QUEUE_MAXSIZE)
-    stop = threading.Event()
-
-    def offer(item) -> bool:
-        while not stop.is_set():
-            try:
-                items.put(item, timeout=_CANCELLATION_POLL_SECONDS)
-                return True
-            except queue.Full:
-                continue
-        return False
-
-    def produce() -> None:
-        try:
-            for chunk in stream:
-                if stop.is_set() or not offer(chunk):
-                    return
-            offer(_STREAM_DONE)
-        except Exception as exc:  # surfaced to the consumer thread
-            offer(exc)
-
-    threading.Thread(target=produce, name="rcoder-llm-stream", daemon=True).start()
-    try:
-        while True:
-            # Check before every item, not only on an empty queue: a producer
-            # that already finished may have left a full queue behind.
-            if cancellation_event.is_set():
-                raise LLMRequestCancelled("LLM stream cancelled")
-            try:
-                item = items.get(timeout=_CANCELLATION_POLL_SECONDS)
-            except queue.Empty:
-                continue
-            if cancellation_event.is_set():
-                raise LLMRequestCancelled("LLM stream cancelled")
-            if item is _STREAM_DONE:
-                return
-            if isinstance(item, Exception):
-                raise item
-            yield item
-    finally:
-        stop.set()
-        if cancellation_event.is_set():
-            _close_stream_detached(stream)
-        else:
-            _close_stream(stream)
 
 
 def canonicalize_request_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -333,53 +103,6 @@ def canonicalize_request_params(params: dict[str, Any]) -> dict[str, Any]:
     return snapshot(params)
 
 
-def _extract_stream_event(chunk: Any) -> list[dict[str, Any]]:
-    """Extract readable, ordered stream events from a chunk."""
-    events: list[dict[str, Any]] = []
-    choices = getattr(chunk, "choices", None) or []
-    delta = choices[0].delta if choices else None
-    if delta is not None:
-        content = getattr(delta, "content", None)
-        if content:
-            events.append({"type": "content", "text": str(content)})
-        reasoning = getattr(delta, "reasoning_content", None)
-        if reasoning:
-            events.append({"type": "reasoning", "text": str(reasoning)})
-        tool_calls = getattr(delta, "tool_calls", None) or []
-        for tool_call in tool_calls:
-            function = getattr(tool_call, "function", None)
-            name = getattr(function, "name", None) if function is not None else None
-            arguments = (
-                getattr(function, "arguments", None) if function is not None else None
-            )
-            if name:
-                events.append(
-                    {
-                        "type": "tool_name",
-                        "text": str(name),
-                        "index": getattr(tool_call, "index", None),
-                    }
-                )
-            if arguments:
-                events.append(
-                    {
-                        "type": "tool_arguments",
-                        "text": str(arguments),
-                        "index": getattr(tool_call, "index", None),
-                    }
-                )
-    usage = getattr(chunk, "usage", None)
-    if usage is not None:
-        events.append(
-            {
-                "type": "usage",
-                "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                "completion_tokens": getattr(usage, "completion_tokens", None),
-            }
-        )
-    return events
-
-
 def _persist_debug_trace(
     payload: dict[str, Any], *, session_id: str | None, trace_id: str | None
 ) -> Path:
@@ -390,6 +113,89 @@ def _persist_debug_trace(
     path = diagnostics_dir / f"llm_trace_{timestamp}_{session_slug}_{trace_slug}.json"
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
+
+
+class _ChatOperation:
+    """Track a single request, including retries that can outlive cancellation."""
+
+    def __init__(
+        self, llm: "LLM", session_id: str | None, trace_id: str | None,
+        metadata: dict[str, Any] | None, cancellation_event: CancellationSignal | None,
+    ) -> None:
+        self.llm = llm
+        self.session_id = session_id
+        self.trace_id = trace_id
+        self.cancellation_event = cancellation_event
+        self.operation_id = trace_id or f"model-{uuid.uuid4().hex}"
+        self.started = time.monotonic()
+        self.metadata = dict(metadata or {})
+        self.metadata.setdefault("session_id", session_id)
+        self.phase: str | None = None
+        self.phase_started = self.started
+        self.attempt: int | None = None
+        self.lock = threading.RLock()
+        self.terminal = False
+
+    def report_phase(
+        self, phase: str, *, status: str = "running", detail: str | None = None,
+        attempt: int | None = None, max_attempts: int | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        monitor = self.llm.performance_monitor
+
+        def record(name: str, started: float, **attributes: Any) -> None:
+            if monitor is not None:
+                monitor.record(
+                    "llm", name, (now - started) * 1000,
+                    status={"failed": "error", "cancelled": "cancelled"}.get(status, "ok"),
+                    attributes={
+                        "model": self.llm.model,
+                        **attributes,
+                        "session_id": self.metadata.get("session_id"),
+                        "turn_id": self.metadata.get("turn_id"),
+                        "trace_id": self.trace_id,
+                        "error_type": error_type,
+                    },
+                )
+
+        if self.phase is not None:
+            record(self.phase, self.phase_started, attempt=self.attempt)
+        running = status == "running"
+        if running:
+            self.phase, self.attempt, self.phase_started = phase, attempt, now
+        else:
+            self.phase = self.attempt = None
+            record("request_total", self.started)
+        self.llm._emit_operation_phase(
+            operation_id=self.operation_id, phase=phase, status=status, detail=detail,
+            started_at=time.time() if running else None,
+            elapsed_ms=None if running else int((time.monotonic() - self.started) * 1000),
+            attempt=attempt, max_attempts=max_attempts,
+            cancelable=self.cancellation_event is not None,
+            error_type=error_type, metadata=self.metadata,
+        )
+
+    def finish_operation(
+        self, phase: str, *, status: str, detail: str | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        with self.lock:
+            if self.terminal:
+                return
+            self.terminal = True
+            self.report_phase(phase, status=status, detail=detail, error_type=error_type)
+
+    def retry_observer(
+        self, attempt: int, maximum: int, wait: float, error: BaseException,
+    ) -> None:
+        with self.lock:
+            if self.terminal:
+                return
+            self.report_phase(
+                "retry_backoff", detail=f"{type(error).__name__}; waiting {wait:.0f}s",
+                attempt=attempt, max_attempts=maximum,
+            )
 
 
 class LLM:
@@ -692,150 +498,131 @@ class LLM:
 
         recorder = usage_recorder.get()
         usage_sink = recorder() if recorder is not None else None
-        prompt_tok = completion_tok = 0
-        cached_input_tok: int | None = None
-        received_first_chunk = False
-        finish_reason = None
-        content_parts: list[str] = []
-        reasoning_parts: list[str] = []
-        tc_map: dict[int, dict] = {}  # index -> {id, name, arguments_str}
-        operation_id = trace_id or f"model-{uuid.uuid4().hex}"
-        operation_started_monotonic = time.monotonic()
-        event_metadata = dict(metadata or {})
-        event_metadata.setdefault("session_id", session_id)
-        active_phase: str | None = None
-        active_phase_started = operation_started_monotonic
-        active_phase_attempt: int | None = None
-        phase_lifecycle_lock = threading.RLock()
-        operation_terminal = False
-
-        def report_phase(
-            phase: str,
-            *,
-            status: str = "running",
-            detail: str | None = None,
-            attempt: int | None = None,
-            max_attempts: int | None = None,
-            error_type: str | None = None,
-        ) -> None:
-            nonlocal active_phase, active_phase_attempt, active_phase_started
-            phase_now = time.monotonic()
-            monitor = self.performance_monitor
-            if monitor is not None and active_phase is not None:
-                phase_status = (
-                    "error"
-                    if status == "failed"
-                    else "cancelled"
-                    if status == "cancelled"
-                    else "ok"
-                )
-                monitor.record(
-                    "llm",
-                    active_phase,
-                    (phase_now - active_phase_started) * 1000,
-                    status=phase_status,
-                    attributes={
-                        "model": self.model,
-                        "attempt": active_phase_attempt,
-                        "session_id": event_metadata.get("session_id"),
-                        "turn_id": event_metadata.get("turn_id"),
-                        "trace_id": trace_id,
-                        "error_type": error_type,
-                    },
-                )
-            if status == "running":
-                active_phase = phase
-                active_phase_attempt = attempt
-                active_phase_started = phase_now
-            else:
-                active_phase = None
-                active_phase_attempt = None
-                if monitor is not None:
-                    monitor.record(
-                        "llm",
-                        "request_total",
-                        (phase_now - operation_started_monotonic) * 1000,
-                        status=(
-                            "error"
-                            if status == "failed"
-                            else "cancelled"
-                            if status == "cancelled"
-                            else "ok"
-                        ),
-                        attributes={
-                            "model": self.model,
-                            "session_id": event_metadata.get("session_id"),
-                            "turn_id": event_metadata.get("turn_id"),
-                            "trace_id": trace_id,
-                            "error_type": error_type,
-                        },
-                    )
-            self._emit_operation_phase(
-                operation_id=operation_id,
-                phase=phase,
-                status=status,
-                detail=detail,
-                started_at=(time.time() if status == "running" else None),
-                elapsed_ms=(
-                    int((time.monotonic() - operation_started_monotonic) * 1000)
-                    if status != "running"
-                    else None
-                ),
-                attempt=attempt,
-                max_attempts=max_attempts,
-                cancelable=cancellation_event is not None,
-                error_type=error_type,
-                metadata=event_metadata,
-            )
-
-        def finish_operation(
-            phase: str,
-            *,
-            status: str,
-            detail: str | None = None,
-            error_type: str | None = None,
-        ) -> None:
-            nonlocal operation_terminal
-            with phase_lifecycle_lock:
-                if operation_terminal:
-                    return
-                operation_terminal = True
-                report_phase(
-                    phase,
-                    status=status,
-                    detail=detail,
-                    error_type=error_type,
-                )
-
-        def retry_observer(
-            attempt: int,
-            maximum: int,
-            wait: float,
-            error: BaseException,
-        ) -> None:
-            with phase_lifecycle_lock:
-                if operation_terminal:
-                    return
-                report_phase(
-                    "retry_backoff",
-                    detail=f"{type(error).__name__}; waiting {wait:.0f}s",
-                    attempt=attempt,
-                    max_attempts=maximum,
-                )
-
-        report_phase("request_build")
+        operation = _ChatOperation(self, session_id, trace_id, metadata, cancellation_event)
+        operation.report_phase("request_build")
         self.last_dispatched_request = None
         image_request_id = self._image_request_id = object()
         self.last_image_attempts = []
         self.image_projection_sources = {}
         self.last_debug_trace_path = None
         raw_messages = [dict(msg) for msg in messages]
+        messages, params = self._prepare_chat_messages(
+            operation, messages, tools, metadata, max_output_tokens,
+        )
+        before_context = BeforeLLMRequestContext(
+            hook_point=HookPoint.BEFORE_LLM_REQUEST,
+            agent_id=(metadata or {}).get("agent_id"),
+            session_generation=(metadata or {}).get("session_generation"),
+            request_params=dict(params),
+            messages=list(messages),
+            tools=list(tools) if tools else [],
+            model=self.model,
+            session_id=session_id,
+            turn_id=(metadata or {}).get("turn_id"),
+            trace_id=trace_id,
+            metadata=dict(metadata or {}),
+        )
+        # Guard and transform failures finish the operation before provider diagnostics apply.
+        before_context = self._run_before_request_hooks(
+            operation, hook_registry, before_context,
+        )
+
+        state = ChatStreamState()
+        try:
+            if cancellation_event is not None and cancellation_event.is_set():
+                raise LLMRequestCancelled("LLM request cancelled before dispatch")
+            has_dispatch_effects = self._commit_dispatch_callbacks(
+                operation, hook_registry, before_context,
+            )
+            # Freeze the payload only after callbacks have claimed or removed their
+            # contributions. Keep the current params available for diagnostics.
+            params = dict(before_context.request_params)
+            params["messages"] = normalize_provider_message_roles(
+                self._project_for_model(operation, before_context.messages)
+            )
+            original_image_messages = params["messages"]
+            params["messages"] = self._project_image_recovery(original_image_messages)
+            stream, stream_options_enabled = self._open_chat_stream(
+                operation,
+                params,
+                original_messages=original_image_messages,
+                image_request_id=image_request_id,
+                has_dispatch_effects=has_dispatch_effects,
+            )
+            operation.report_phase("await_first_chunk")
+            response = consume_chat_stream(
+                stream,
+                state,
+                settings=self,
+                cancellation_event=cancellation_event,
+                on_first_chunk=lambda: operation.report_phase("streaming"),
+                on_token=on_token,
+                on_reasoning_token=on_reasoning_token,
+            )
+            return self._finalize_chat_response(
+                operation,
+                response,
+                state,
+                params=params,
+                stream_options_enabled=stream_options_enabled,
+                raw_messages=raw_messages,
+                messages=messages,
+                before_context=before_context,
+                hook_registry=hook_registry,
+            )
+        except IncompleteModelResponse as error:
+            operation.finish_operation(
+                "incomplete", status="failed", detail=str(error),
+                error_type=type(error).__name__,
+            )
+            raise
+        except LLMRequestCancelled:
+            operation.finish_operation("cancelled", status="cancelled")
+            raise
+        except Exception as error:
+            self._handle_chat_error(
+                operation,
+                error,
+                params=params,
+                raw_messages=raw_messages,
+                messages=messages,
+                before_context=before_context,
+            )
+            raise
+        finally:
+            if usage_sink is not None and state.received_first_chunk:
+                usage_sink(state.usage(messages))
+
+    def _project_for_model(self, operation: _ChatOperation, source: list[dict]) -> list[dict]:
+        session_id = operation.session_id
+        metadata = operation.metadata
+        projected = project_images(
+            source,
+            supports_images=self.supports_images,
+            load_image=(lambda image: self.image_store.data_url(session_id, image))
+            if self.image_store is not None and session_id else None,
+            retention=metadata.get("image_retention", "history"),
+            turn_id=metadata.get("image_turn_id", metadata.get("turn_id")),
+        )
+        for original, message in zip(source, projected):
+            if image_parts([original]):
+                self.image_projection_sources[content_hash(message)] = (
+                    self.image_projection_sources.get(content_hash(original), original)
+                )
+        return projected
+
+    def _prepare_chat_messages(
+        self, operation: _ChatOperation, messages: list[dict], tools: list[dict] | None,
+        metadata: dict[str, Any] | None, max_output_tokens: int | None,
+    ) -> tuple[list[dict], dict[str, Any]]:
+        session_id = operation.session_id
+        event_metadata = operation.metadata
         recovery_key = (
             session_id,
             event_metadata.get("agent_id"),
             event_metadata.get("image_turn_id")
             or event_metadata.get("turn_id")
-            or operation_id,
+            or operation.operation_id,
         )
         if recovery_key != self._image_recovery_key and (
             event_metadata.get("turn_id")
@@ -845,30 +632,8 @@ class LLM:
             self._image_recovery_key = recovery_key
             self._image_recovery = ImageRecovery()
 
-        def project_for_model(source):
-            projected = project_images(
-                source,
-                supports_images=self.supports_images,
-                load_image=(lambda image: self.image_store.data_url(session_id, image))
-                if self.image_store is not None and session_id
-                else None,
-                retention=event_metadata.get("image_retention", "history"),
-                turn_id=event_metadata.get(
-                    "image_turn_id", event_metadata.get("turn_id")
-                ),
-            )
-            for original, message in zip(source, projected):
-                if image_parts([original]):
-                    self.image_projection_sources[content_hash(message)] = (
-                        self.image_projection_sources.get(
-                            content_hash(original), original
-                        )
-                    )
-            return projected
-
-        messages = project_for_model(messages)
         messages = sanitize_messages_for_llm(
-            messages,
+            self._project_for_model(operation, messages),
             preserve_reasoning_content=self.preserve_reasoning_content,
             backfill_reasoning_content_for_tool_calls=self.backfill_reasoning_content_for_tool_calls,
             reasoning_replay_mode=self.reasoning_replay_mode,
@@ -877,19 +642,16 @@ class LLM:
             thinking_enabled=bool(self.thinking_enabled),
         )
 
-        # Diagnostic: detect placeholder backfills that may mask missing
-        # reasoning_content (e.g. when the provider/proxy didn't return any).
         if self.thinking_enabled and self.preserve_reasoning_content:
             placeholder = self.reasoning_replay_placeholder
-            backfilled_indices: list[int] = []
-            for idx, msg in enumerate(messages):
-                if msg.get("role") != "assistant":
-                    continue
-                if not msg.get("tool_calls"):
-                    continue
-                rc = msg.get("reasoning_content")
-                if isinstance(rc, str) and rc == placeholder:
-                    backfilled_indices.append(idx)
+            backfilled_indices = [
+                idx
+                for idx, msg in enumerate(messages)
+                if msg.get("role") == "assistant"
+                and msg.get("tool_calls")
+                and isinstance(msg.get("reasoning_content"), str)
+                and msg["reasoning_content"] == placeholder
+            ]
             if backfilled_indices:
                 self._emit_debug(
                     "[reasoning] sanitizer backfilled placeholder "
@@ -908,49 +670,33 @@ class LLM:
                 params["_rc_volatile_tail_count"] = 1
         if tools:
             params["tools"] = tools
+        return messages, params
 
-        before_context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            agent_id=(metadata or {}).get("agent_id"),
-            session_generation=(metadata or {}).get("session_generation"),
-            request_params=dict(params),
-            messages=list(messages),
-            tools=list(tools) if tools else [],
-            model=self.model,
-            session_id=session_id,
-            turn_id=(metadata or {}).get("turn_id"),
-            trace_id=trace_id,
-            metadata=dict(metadata or {}),
-        )
-
+    def _run_before_request_hooks(
+        self, operation: _ChatOperation, registry: HookRegistry | None,
+        context: BeforeLLMRequestContext,
+    ) -> BeforeLLMRequestContext:
+        if registry is None:
+            return context
+        point = HookPoint.BEFORE_LLM_REQUEST
         try:
-            if hook_registry is not None:
-                guard_decisions = hook_registry.run_guards(
-                    HookPoint.BEFORE_LLM_REQUEST, before_context
-                )
-                denied = next((d for d in guard_decisions if not d.allowed), None)
-                if denied is not None:
-                    raise RuntimeError(
-                        denied.reason or "LLM request blocked by guard hook"
-                    )
-                before_context = hook_registry.run_transforms(
-                    HookPoint.BEFORE_LLM_REQUEST, before_context
-                )
-                hook_registry.run_observers(
-                    HookPoint.BEFORE_LLM_REQUEST, before_context
-                )
-
-            # Narrow back from HookContext — run_transforms preserves the same
-            # type, but the type system doesn't track that invariant.
-            before_context = cast(BeforeLLMRequestContext, before_context)
+            guards = registry.run_guards(point, context)
+            denied = next((d for d in guards if not d.allowed), None)
+            if denied is not None:
+                raise RuntimeError(denied.reason or "LLM request blocked by guard hook")
+            transformed = registry.run_transforms(point, context)
+            registry.run_observers(point, transformed)
+            return cast(BeforeLLMRequestContext, transformed)
         except LLMRequestDeferred:
-            finish_operation("completed", status="completed", detail="Deferred for context compaction")
+            operation.finish_operation(
+                "completed", status="completed", detail="Deferred for context compaction",
+            )
             raise
         except LLMRequestCancelled:
-            finish_operation("cancelled", status="cancelled")
+            operation.finish_operation("cancelled", status="cancelled")
             raise
         except Exception as error:
-            finish_operation(
+            operation.finish_operation(
                 "failed",
                 status="failed",
                 detail=str(error)[:160] or type(error).__name__,
@@ -958,433 +704,185 @@ class LLM:
             )
             raise
 
-        debug_stream_events: list[dict[str, Any]] = []
-        debug_stream_options_enabled = False
+    def _commit_dispatch_callbacks(
+        self, operation: _ChatOperation, hook_registry: HookRegistry | None,
+        before_context: BeforeLLMRequestContext,
+    ) -> bool:
+        has_dispatch_effects = before_context._has_dispatch_callbacks()
+        # A broken telemetry sink must neither block nor revive dispatch.
+        if has_dispatch_effects:
+            with suppress(Exception):
+                operation.report_phase("dispatch_callback")
+        failures = before_context._commit_dispatch_callbacks()
+        if failures:
+            primary_error_type = _safe_exception_type(failures[0])
+            for error in failures:
+                error_type = _safe_exception_type(error)
+                diagnostic = HookDiagnostic(
+                    hook_name="deferred_dispatch",
+                    hook_point=HookPoint.BEFORE_LLM_REQUEST,
+                    hook_kind=HookKind.OBSERVER,
+                    message=(
+                        "Deferred dispatch callback failed "
+                        f"(phase=dispatch_callback, error_type={error_type})"
+                    ),
+                    severity="error",
+                )
+                with suppress(Exception):
+                    if hook_registry is not None:
+                        hook_registry.report_diagnostic(diagnostic)
+                    else:
+                        self._emit_debug(
+                            f"[hooks] {diagnostic.message}",
+                            phase="dispatch_callback", error_type=error_type,
+                        )
+            with suppress(Exception):
+                operation.finish_operation(
+                    "dispatch_callback", status="failed",
+                    detail=f"Deferred dispatch callback failed (error_type={primary_error_type})",
+                    error_type=primary_error_type,
+                )
+            raise LLMDispatchCallbackError(error_type=primary_error_type) from None
+        if before_context._consume_dispatch_payload_changed():
+            refresh_budget = getattr(hook_registry, "refresh_final_request_budget", None)
+            if callable(refresh_budget):
+                refresh_budget(before_context)
+        return has_dispatch_effects
+
+    def _open_chat_stream(
+        self, operation: _ChatOperation, params: dict[str, Any], *,
+        original_messages: list[dict], image_request_id: object, has_dispatch_effects: bool,
+    ) -> tuple[Any, bool]:
+        cancellation_event = operation.cancellation_event
+        provider_attempts = 1 if has_dispatch_effects else LLM_MAX_ATTEMPTS
+        retry_cancellation = None if has_dispatch_effects else cancellation_event
+
+        def open_stream(detail: str | None = None) -> Any:
+            self.last_dispatched_request = canonicalize_request_params(params)
+            operation.report_phase(
+                "connect", detail=detail, attempt=1, max_attempts=provider_attempts,
+            )
+            return _cancellable_stream_open(
+                lambda: self._call_with_image_recovery(
+                    params,
+                    operation.retry_observer,
+                    original_messages=original_messages,
+                    cancellation_event=retry_cancellation,
+                    max_attempts=provider_attempts,
+                    request_id=image_request_id,
+                    recovery_cancellation=cancellation_event,
+                ),
+                cancellation_event,
+            )
 
         try:
-            if cancellation_event is not None and cancellation_event.is_set():
-                raise LLMRequestCancelled("LLM request cancelled before dispatch")
-            has_dispatch_effects = before_context._has_dispatch_callbacks()
-            if has_dispatch_effects:
-                try:
-                    report_phase("dispatch_callback")
-                except Exception:
-                    # Phase reporting is secondary observation. It must not
-                    # decide whether a final callback or provider call runs.
-                    pass
-            dispatch_failures = before_context._commit_dispatch_callbacks()
-            if dispatch_failures:
-                primary_error_type = _safe_exception_type(dispatch_failures[0])
-                for error in dispatch_failures:
-                    error_type = _safe_exception_type(error)
-                    diagnostic = HookDiagnostic(
-                        hook_name="deferred_dispatch",
-                        hook_point=HookPoint.BEFORE_LLM_REQUEST,
-                        hook_kind=HookKind.OBSERVER,
-                        message=(
-                            "Deferred dispatch callback failed "
-                            "(phase=dispatch_callback, "
-                            f"error_type={error_type})"
-                        ),
-                        severity="error",
-                    )
-                    try:
-                        if hook_registry is not None:
-                            hook_registry.report_diagnostic(diagnostic)
-                        else:
-                            self._emit_debug(
-                                f"[hooks] {diagnostic.message}",
-                                phase="dispatch_callback",
-                                error_type=error_type,
-                            )
-                    except Exception:
-                        # Do not let a broken diagnostic sink replace the
-                        # callback failure or revive provider dispatch.
-                        pass
-                try:
-                    finish_operation(
-                        "dispatch_callback",
-                        status="failed",
-                        detail=(
-                            "Deferred dispatch callback failed "
-                            f"(error_type={primary_error_type})"
-                        ),
-                        error_type=primary_error_type,
-                    )
-                except Exception:
-                    # Runtime telemetry is also secondary to the real failure.
-                    pass
-                raise LLMDispatchCallbackError(error_type=primary_error_type) from None
-            if before_context._consume_dispatch_payload_changed():
-                refresh_budget = getattr(
-                    hook_registry,
-                    "refresh_final_request_budget",
-                    None,
-                )
-                if callable(refresh_budget):
-                    refresh_budget(before_context)
-            params = dict(before_context.request_params)
-            # Freeze messages only after dispatch callbacks have atomically
-            # claimed or removed their final-payload contribution.
-            params["messages"] = normalize_provider_message_roles(
-                project_for_model(before_context.messages)
-            )
-            original_image_messages = params["messages"]
-            params["messages"] = self._project_image_recovery(original_image_messages)
-            provider_attempts = 1 if has_dispatch_effects else LLM_MAX_ATTEMPTS
-            retry_cancellation = None if has_dispatch_effects else cancellation_event
-            # stream_options is an OpenAI extension
-            try:
-                params["stream_options"] = {"include_usage": True}
-                self.last_dispatched_request = canonicalize_request_params(params)
-                report_phase("connect", attempt=1, max_attempts=provider_attempts)
-                stream = _cancellable_stream_open(
-                    lambda: self._call_with_image_recovery(
-                        params,
-                        retry_observer,
-                        original_messages=original_image_messages,
-                        cancellation_event=retry_cancellation,
-                        max_attempts=provider_attempts,
-                        request_id=image_request_id,
-                        recovery_cancellation=cancellation_event,
-                    ),
-                    cancellation_event,
-                )
-                debug_stream_options_enabled = True
-            except LLMRequestCancelled:
+            params["stream_options"] = {"include_usage": True}
+            return open_stream(), True
+        except LLMRequestCancelled:
+            raise
+        except Exception as error:
+            if not _stream_options_unsupported(error):
                 raise
-            except Exception as error:
-                if not _stream_options_unsupported(error):
-                    raise
-                if cancellation_event is not None and cancellation_event.is_set():
-                    raise LLMRequestCancelled(
-                        "LLM request cancelled before fallback dispatch"
-                    )
-                params.pop("stream_options", None)
-                self.last_dispatched_request = canonicalize_request_params(params)
-                report_phase(
-                    "connect",
-                    detail="retrying without stream usage extension",
-                    attempt=1,
-                    max_attempts=provider_attempts,
-                )
-                stream = _cancellable_stream_open(
-                    lambda: self._call_with_image_recovery(
-                        params,
-                        retry_observer,
-                        original_messages=original_image_messages,
-                        cancellation_event=retry_cancellation,
-                        max_attempts=provider_attempts,
-                        request_id=image_request_id,
-                        recovery_cancellation=cancellation_event,
-                    ),
-                    cancellation_event,
-                )
-            report_phase("await_first_chunk")
-
-            # Accumulate response
-            tokens: list[str] = []  # Collect streamed tokens
-            for chunk in _cancellable_stream_chunks(stream, cancellation_event):
-                if cancellation_event is not None and cancellation_event.is_set():
-                    raise LLMRequestCancelled("LLM stream cancelled")
-                if not received_first_chunk:
-                    received_first_chunk = True
-                    report_phase("streaming")
-                if (
-                    self.debug_trace
-                    and len(debug_stream_events) < MAX_DEBUG_STREAM_EVENTS
-                ):
-                    debug_stream_events.extend(_extract_stream_event(chunk))
-                    if len(debug_stream_events) > MAX_DEBUG_STREAM_EVENTS:
-                        debug_stream_events = debug_stream_events[
-                            :MAX_DEBUG_STREAM_EVENTS
-                        ]
-
-                # Usage info comes in the final chunk
-                if chunk.usage:
-                    prompt_tok = chunk.usage.prompt_tokens
-                    completion_tok = chunk.usage.completion_tokens
-                    details = getattr(chunk.usage, "prompt_tokens_details", None)
-                    if isinstance(details, dict):
-                        cached_value = details.get("cached_tokens")
-                    else:
-                        cached_value = getattr(details, "cached_tokens", None)
-                    if cached_value is None:
-                        cached_value = getattr(
-                            chunk.usage, "cache_read_input_tokens", None
-                        )
-                    if cached_value is None:
-                        cached_value = getattr(chunk.usage, "cached_tokens", None)
-                    if cached_value is None:
-                        cached_value = getattr(chunk.usage, "prompt_cache_hit_tokens", None)
-                    if cached_value is not None:
-                        cached_input_tok = max(0, int(cached_value))
-
-                if not chunk.choices:
-                    continue
-                finish_reason = getattr(chunk.choices[0], "finish_reason", None) or finish_reason
-                delta = chunk.choices[0].delta
-
-                # Accumulate text
-                if delta.content:
-                    content_parts.append(delta.content)
-                    tokens.append(delta.content)
-                    if on_token is not None:
-                        on_token(delta.content)
-
-                if self.preserve_reasoning_content and getattr(
-                    delta, "reasoning_content", None
-                ):
-                    reasoning_parts.append(delta.reasoning_content)
-                    if on_reasoning_token is not None:
-                        on_reasoning_token(delta.reasoning_content)
-
-                # Accumulate tool calls across chunks
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in tc_map:
-                            tc_map[idx] = {"id": "", "name": "", "args": ""}
-                        if tc_delta.id:
-                            tc_map[idx]["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                tc_map[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                tc_map[idx]["args"] += tc_delta.function.arguments
-
             if cancellation_event is not None and cancellation_event.is_set():
-                raise LLMRequestCancelled("LLM stream cancelled")
+                raise LLMRequestCancelled("LLM request cancelled before fallback dispatch")
+            params.pop("stream_options", None)
+            return open_stream("retrying without stream usage extension"), False
 
-            finish_reason = getattr(stream, "finish_reason", None) or finish_reason
-            if finish_reason in INCOMPLETE_FINISH_REASONS:
-                # Even well-formed argument fragments may belong to a truncated batch.
-                # Keep partial text and usage, but never parse or replay its tool items.
-                raise IncompleteModelResponse(LLMResponse(
-                    content="".join(content_parts),
-                    reasoning_content="".join(reasoning_parts) or None,
-                    finish_reason=finish_reason,
-                    prompt_tokens=prompt_tok,
-                    completion_tokens=completion_tok,
-                    cached_input_tokens=cached_input_tok,
-                ))
-
-            # Parse accumulated tool calls
-            parsed: list[ToolCall] = []
-            for tool_call_index, idx in enumerate(sorted(tc_map)):
-                raw = tc_map[idx]
-                tool_call_id = raw.get("id") or f"tool_call_{idx}"
-                args, argument_error_code, argument_error_type = _parse_tool_arguments(
-                    raw.get("args")
-                )
-                if args is None or argument_error_code is not None:
-                    raise LLMToolArgumentsError(
-                        code=argument_error_code or "invalid_tool_arguments",
-                        error_type=argument_error_type or "Exception",
-                        tool_call_index=tool_call_index,
-                    ) from None
-                parsed.append(
-                    ToolCall(
-                        id=tool_call_id,
-                        name=raw["name"],
-                        arguments=args,
-                    )
-                )
-
-            response = LLMResponse(
-                content="".join(content_parts),
-                reasoning_content=(
-                    "".join(reasoning_parts)
-                    if self.preserve_reasoning_content
-                    else None
-                ),
-                tool_calls=parsed,
-                prompt_tokens=prompt_tok,
-                completion_tokens=completion_tok,
-                cached_input_tokens=cached_input_tok,
-                provider_data=getattr(stream, "provider_data", None),
-                finish_reason=finish_reason,
-                tokens=tokens,
+    def _finalize_chat_response(
+        self, operation: _ChatOperation, response: LLMResponse, state: ChatStreamState, *,
+        params: dict[str, Any], stream_options_enabled: bool, raw_messages: list[dict],
+        messages: list[dict], before_context: BeforeLLMRequestContext,
+        hook_registry: HookRegistry | None,
+    ) -> LLMResponse:
+        session_id, trace_id = operation.session_id, operation.trace_id
+        if self.thinking_enabled and self.preserve_reasoning_content and not state.reasoning_parts:
+            self._emit_debug(
+                "[reasoning] thinking enabled but no reasoning_content received in stream",
+                model=self.model, has_tool_calls=bool(response.tool_calls),
+                content_chars=len(response.content or ""),
             )
 
-            # Diagnostic: thinking is enabled but the stream delivered zero
-            # reasoning_content.  This usually means the provider / proxy does
-            # not surface reasoning in deltas (or uses a different field name).
-            if (
-                self.thinking_enabled
-                and self.preserve_reasoning_content
-                and not reasoning_parts
-            ):
-                self._emit_debug(
-                    "[reasoning] thinking enabled but no reasoning_content "
-                    "received in stream",
-                    model=self.model,
-                    has_tool_calls=bool(parsed),
-                    content_chars=len(response.content or ""),
-                )
-
-            if self.debug_trace:
-                reasoning_received = bool(response.reasoning_content)
-                reasoning_stream_chunks = sum(
-                    1 for ev in debug_stream_events if ev.get("type") == "reasoning"
-                )
-                trace_payload = {
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "session_id": session_id,
-                    "trace_id": trace_id,
-                    "model": self.model,
-                    "base_url": self.base_url,
-                    "request": {
-                        "request_mode": self.request_mode,
-                        "temperature": params.get("temperature"),
-                        "max_tokens": params.get("max_tokens"),
-                        "stream": params.get("stream"),
-                        "stream_options": params.get("stream_options"),
-                        "stream_options_enabled": debug_stream_options_enabled,
-                        "tool_count": len(params.get("tools") or []),
-                        "reasoning_effort": params.get("reasoning_effort"),
-                        "reasoning_replay_mode": self.reasoning_replay_mode or "none",
-                        "thinking_enabled": self.thinking_enabled,
-                        "thinking_type": (
-                            (
-                                (params.get("extra_body") or {}).get("thinking") or {}
-                            ).get("type")
-                        ),
-                        "preserve_reasoning_content": self.preserve_reasoning_content,
-                    },
-                    # Credential-free, hook-transformed request exactly as it
-                    # was handed to the provider adapter. This is
-                    # intentionally debug-only and never embedded in the
-                    # append-only session ledger.
-                    "dispatched_request": self.last_dispatched_request,
-                    "messages": {
-                        "raw_count": len(raw_messages),
-                        "sanitized_count": len(messages),
-                        "raw_tail": snapshot_messages(raw_messages),
-                        "sanitized_tail": snapshot_messages(messages),
-                    },
-                    "stream": {
-                        "event_count": len(debug_stream_events),
-                        "reasoning_chunks": reasoning_stream_chunks,
-                        "events": debug_stream_events,
-                    },
-                    "response": {
-                        "content": response.content or "",
-                        "reasoning_content": response.reasoning_content or "",
-                        "reasoning_received": reasoning_received,
-                        "reasoning_chars": len(response.reasoning_content or ""),
-                        "tool_calls": [
-                            {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                            for tc in response.tool_calls
-                        ],
-                        "usage": {
-                            "prompt_tokens": response.prompt_tokens,
-                            "completion_tokens": response.completion_tokens,
-                            "cached_input_tokens": response.cached_input_tokens,
-                        },
-                    },
-                    "metadata": dict(before_context.metadata),
-                }
-                trace_path = _persist_debug_trace(
-                    trace_payload, session_id=session_id, trace_id=trace_id
-                )
-                self.last_debug_trace_path = str(trace_path)
-                self._emit_debug(
-                    f"LLM trace saved: {trace_path}",
-                    trace_path=str(trace_path),
-                    session_id=session_id,
-                    trace_id=trace_id,
-                )
-
-            after_context = AfterLLMResponseContext(
-                hook_point=HookPoint.AFTER_LLM_RESPONSE,
-                request_params=dict(params),
-                response=response,
-                model=self.model,
+        if self.debug_trace:
+            trace_payload = build_debug_trace(
+                settings=self, session_id=session_id, trace_id=trace_id,
+                params=params, stream_options_enabled=stream_options_enabled,
+                raw_messages=raw_messages, messages=messages, events=state.debug_events,
+                response=response, metadata=before_context.metadata,
+            )
+            trace_path = _persist_debug_trace(
+                trace_payload, session_id=session_id, trace_id=trace_id
+            )
+            self.last_debug_trace_path = str(trace_path)
+            self._emit_debug(
+                f"LLM trace saved: {trace_path}",
+                trace_path=str(trace_path),
                 session_id=session_id,
                 trace_id=trace_id,
-                metadata=dict(before_context.metadata),
             )
 
-            if hook_registry is not None:
-                after_context = hook_registry.run_transforms(
-                    HookPoint.AFTER_LLM_RESPONSE, after_context
-                )
-                hook_registry.run_observers(HookPoint.AFTER_LLM_RESPONSE, after_context)
+        after_context = AfterLLMResponseContext(
+            hook_point=HookPoint.AFTER_LLM_RESPONSE,
+            request_params=dict(params),
+            response=response,
+            model=self.model,
+            session_id=session_id,
+            trace_id=trace_id,
+            metadata=dict(before_context.metadata),
+        )
 
-            # Narrow back from HookContext (same reasoning as above).
-            after_context = cast(AfterLLMResponseContext, after_context)
-            finish_operation("completed", status="completed")
-            return after_context.response or response
-        except IncompleteModelResponse as error:
-            finish_operation("incomplete", status="failed", detail=str(error), error_type=type(error).__name__)
-            raise
-        except LLMRequestCancelled:
-            finish_operation("cancelled", status="cancelled")
-            raise
-        except Exception as e:
-            failure_phase = "failed"
-            failure_error_type = type(e).__name__
-            if isinstance(e, LLMToolArgumentsError):
-                failure_phase = e.phase
-                failure_error_type = e.error_type
-            try:
-                finish_operation(
-                    failure_phase,
-                    status="failed",
-                    detail=str(e)[:160] or type(e).__name__,
-                    error_type=failure_error_type,
-                )
-            except Exception:
-                # Telemetry is secondary and must not replace the provider
-                # protocol failure that terminated this request.
-                pass
-            diagnostic_path: Path | None = None
-            try:
-                diagnostic_path = persist_llm_error_diagnostic(
-                    model=self.model,
-                    base_url=self.base_url,
-                    session_id=session_id,
-                    request_params=params,
-                    raw_messages=raw_messages,
-                    sanitized_messages=messages,
-                    error=e,
-                    metadata=dict(before_context.metadata),
-                )
-            except Exception as diagnostic_error:
-                try:
-                    self._emit_debug(
-                        "[llm] error diagnostic persistence failed",
-                        phase="error_diagnostic",
-                        error_type=_safe_exception_type(diagnostic_error),
-                    )
-                except Exception:
-                    pass
-            if diagnostic_path is not None:
-                setattr(e, "llm_diagnostic_path", str(diagnostic_path))
-                if session_id:
-                    before_context.metadata["llm_error_diagnostic_path"] = str(
-                        diagnostic_path
-                    )
-            if not isinstance(e, ContextWindowExceeded) and is_context_window_error(e):
-                raise ContextWindowExceeded("Provider rejected the request: context window exceeded.") from e
-            raise
+        if hook_registry is not None:
+            after_context = hook_registry.run_transforms(
+                HookPoint.AFTER_LLM_RESPONSE, after_context
+            )
+            hook_registry.run_observers(HookPoint.AFTER_LLM_RESPONSE, after_context)
 
-        finally:
-            if usage_sink is not None and received_first_chunk:
-                estimated = not prompt_tok
-                output = "".join(content_parts + reasoning_parts) + json.dumps(tc_map)
-                usage_sink(
-                    {
-                        "input_tokens": prompt_tok
-                        or max(1, len(json.dumps(messages, ensure_ascii=False)) // 4),
-                        "cached_input_tokens": cached_input_tok,
-                        "output_tokens": completion_tok
-                        if not estimated
-                        else len(output) // 4,
-                        "estimated": estimated,
-                    }
+        after_context = cast(AfterLLMResponseContext, after_context)
+        operation.finish_operation("completed", status="completed")
+        return after_context.response or response
+
+    def _handle_chat_error(
+        self, operation: _ChatOperation, error: Exception, *, params: dict[str, Any],
+        raw_messages: list[dict], messages: list[dict], before_context: BeforeLLMRequestContext,
+    ) -> None:
+        session_id = operation.session_id
+        phase, error_type = "failed", type(error).__name__
+        if isinstance(error, LLMToolArgumentsError):
+            phase, error_type = error.phase, error.error_type
+        # Telemetry must not replace the original provider failure.
+        with suppress(Exception):
+            operation.finish_operation(
+                phase, status="failed", detail=str(error)[:160] or type(error).__name__,
+                error_type=error_type,
+            )
+        diagnostic_path: Path | None = None
+        try:
+            diagnostic_path = persist_llm_error_diagnostic(
+                model=self.model,
+                base_url=self.base_url,
+                session_id=session_id,
+                request_params=params,
+                raw_messages=raw_messages,
+                sanitized_messages=messages,
+                error=error,
+                metadata=dict(before_context.metadata),
+            )
+        except Exception as diagnostic_error:
+            with suppress(Exception):
+                self._emit_debug(
+                    "[llm] error diagnostic persistence failed",
+                    phase="error_diagnostic",
+                    error_type=_safe_exception_type(diagnostic_error),
                 )
+        if diagnostic_path is not None:
+            setattr(error, "llm_diagnostic_path", str(diagnostic_path))
+            if session_id:
+                before_context.metadata["llm_error_diagnostic_path"] = str(
+                    diagnostic_path
+                )
+        if not isinstance(error, ContextWindowExceeded) and is_context_window_error(error):
+            raise ContextWindowExceeded(
+                "Provider rejected the request: context window exceeded."
+            ) from error
 
     def _call_with_image_recovery(
         self,
