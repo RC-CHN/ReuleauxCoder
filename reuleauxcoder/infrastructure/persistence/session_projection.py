@@ -12,12 +12,15 @@ import stat
 from typing import Iterable
 
 from reuleauxcoder.domain.session.models import SessionMetadata
+from reuleauxcoder.infrastructure.persistence.session_inventory import (
+    INDEX_DIRECTORY_NAME as INDEX_DIRECTORY_NAME,
+    SessionProjectionRow as SessionProjectionRow,
+)
 from reuleauxcoder.infrastructure.persistence.session_paths import (
     session_path_candidates,
 )
 
 
-INDEX_DIRECTORY_NAME = ".inventory"
 INDEX_DATABASE_NAME = "sessions.sqlite3"
 INDEX_DIRTY_NAME = "dirty"
 INDEX_FAILURE_NAME = "failure"
@@ -34,20 +37,6 @@ class SessionProjectionError(RuntimeError):
             "Session query projection failed "
             f"(error_type={self.error_type}, ref=session_index)"
         )
-
-
-@dataclass(frozen=True, slots=True)
-class SessionProjectionRow:
-    metadata: SessionMetadata
-    rank_mtime_ns: int
-    rank_saved_at: float
-    source_kind: str
-    source_mtime_ns: int
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    event_count: int = 0
-    request_count: int = 0
-    checkpoint_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
