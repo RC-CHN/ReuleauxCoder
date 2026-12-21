@@ -124,7 +124,10 @@ def cli(tmp_path):
                 "lsp": {"enabled": False},
                 "mcp": {"servers": {}},
                 "remote_exec": {"enabled": False},
-                "approval": {"default_mode": "require_approval"},
+                "approval": {
+                    "default_mode": "require_approval",
+                    "rules": [{"tool_name": "write_file", "action": "require_approval"}],
+                },
             }
         ),
         encoding="utf-8",

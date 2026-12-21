@@ -253,7 +253,9 @@ def test_interactor_cancels_every_request(workspace):
 @pytest.mark.parametrize(
     "option",
     [
-        ["--policy", "workspace-auto"],
+        ["--policy", "invalid"],
+        ["--lsp", "auto"],
+        ["--token-budget", "1"],
         ["--lsp", "on"],
         ["--check-argv", '["echo"]'],
         ["--max-seconds", "inf"],
@@ -264,7 +266,18 @@ def test_interactor_cancels_every_request(workspace):
 def test_cli_rejects_unsafe_flags_before_writes(workspace, option):
     store = workspace.parent / "store"
     assert (
-        main_exec(["task", "--cwd", str(workspace), "--store", str(store), *option])
+        main_exec(
+            [
+                "task",
+                "--policy",
+                "read-only",
+                "--cwd",
+                str(workspace),
+                "--store",
+                str(store),
+                *option,
+            ]
+        )
         == 2
     )
     assert not store.exists() and not list(workspace.iterdir())
@@ -371,7 +384,7 @@ def test_cli_launch_idempotency_and_logs(workspace, monkeypatch, capsys):
         lambda *args: run_exec(*args, dependencies=model.dependencies),
     )
     store = ["--store", str(workspace.parent / "runs")]
-    args = [*store, "--cwd", str(workspace), "--id", "STABLE"]
+    args = [*store, "--policy", "read-only", "--cwd", str(workspace), "--id", "STABLE"]
     monkeypatch.setattr(sys, "argv", ["rcoder", "exec", *args, "task"])
     assert launcher.main() == 3
     assert json.loads(capsys.readouterr().out)["response"] == "summary"
@@ -396,7 +409,15 @@ def test_ephemeral_keeps_handoff_until_delivery(workspace, monkeypatch, capsys, 
     )
     monkeypatch.setattr(sys, "stdin", io.StringIO("instructions"))
     target = workspace / "results" / "out.json"
-    args = ["--cwd", str(workspace), "--ephemeral", "--task-file", "-"]
+    args = [
+        "--policy",
+        "read-only",
+        "--cwd",
+        str(workspace),
+        "--ephemeral",
+        "--task-file",
+        "-",
+    ]
     assert main_exec(args + (["-o", str(target)] if output else [])) == 0
     data = read_json(target) if output else json.loads(capsys.readouterr().out)
     assert data["status"] == "completed" and data["response"] == "summary"
