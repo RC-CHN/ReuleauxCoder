@@ -14,7 +14,7 @@ def _python_sources(relative_root: str) -> str:
 
 
 def test_builtin_contributions_do_not_register_during_import() -> None:
-    command_sources = _python_sources("reuleauxcoder/extensions/command/builtin")
+    command_sources = _python_sources("reuleauxcoder/app/commands/builtin")
     tool_sources = _python_sources("reuleauxcoder/extensions/tools/builtin")
     hook_sources = _python_sources("reuleauxcoder/extensions/hooks/builtin")
 

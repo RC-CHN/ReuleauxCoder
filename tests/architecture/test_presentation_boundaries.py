@@ -15,6 +15,7 @@ def _imports(path: Path) -> set[str]:
             names.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             names.add(node.module)
+            names.update(f"{node.module}.{alias.name}" for alias in node.names)
     return names
 
 
@@ -55,7 +56,6 @@ def test_command_application_and_features_do_not_import_frontends() -> None:
     forbidden = ("rich", "textual", "prompt_toolkit", "reuleauxcoder.interfaces")
     violations = []
     paths = [
-        *(ROOT / "reuleauxcoder/extensions/command").rglob("*.py"),
         *(ROOT / "reuleauxcoder/app/commands").rglob("*.py"),
         *(ROOT / "reuleauxcoder/app/rpc").rglob("*.py"),
         ROOT / "reuleauxcoder/app/ui_events.py",
@@ -72,7 +72,7 @@ def test_command_frontends_depend_on_contracts_without_dispatch_or_storage():
     forbidden = (
         "reuleauxcoder.app.commands.service",
         "reuleauxcoder.app.commands.registry",
-        "reuleauxcoder.extensions.command",
+        "reuleauxcoder.app.commands.builtin",
         "reuleauxcoder.infrastructure.persistence",
         "reuleauxcoder.app.rpc.server",
         "reuleauxcoder.domain.agent.agent",
@@ -94,7 +94,7 @@ def test_command_frontends_depend_on_contracts_without_dispatch_or_storage():
 
 
 def test_command_handlers_only_use_single_typed_effect_channel() -> None:
-    command_root = ROOT / "reuleauxcoder" / "extensions" / "command"
+    command_root = ROOT / "reuleauxcoder" / "app" / "commands" / "builtin"
     sources = "\n".join(
         path.read_text(encoding="utf-8") for path in command_root.rglob("*.py")
     )
@@ -126,7 +126,7 @@ def test_remote_adapter_submits_only_through_rpc() -> None:
 
 
 def test_core_config_parser_does_not_consume_legacy_model_alias() -> None:
-    source = (ROOT / "reuleauxcoder" / "services" / "config" / "loader.py").read_text(
+    source = (ROOT / "reuleauxcoder" / "services" / "config" / "parser.py").read_text(
         encoding="utf-8"
     )
     parser_source = source.split("def _parse_config", 1)[1]

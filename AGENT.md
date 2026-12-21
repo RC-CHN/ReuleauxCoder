@@ -23,7 +23,7 @@ reuleauxcoder/
 ├── domain/          # agent, events, ports, hooks, sessions, policies
 ├── services/        # LLM, prompt and config services
 ├── infrastructure/  # local workspace/process/storage/platform adapters
-├── extensions/      # tools, commands, LSP, MCP, skills, subagent, remote exec
+├── extensions/      # tools, LSP, MCP, skills, subagent, remote exec
 ├── presentation/    # UI-neutral reducer, cells, policies and semantics
 ├── interfaces/      # CLI/TUI adapters, interface ports, bootstrap
 └── compat/          # compatibility helpers
@@ -44,6 +44,7 @@ reuleauxcoder-client/
 
 Layer rules:
 
+- Python runtime imports flow down from interfaces through app, extensions, services and infrastructure to domain. Presentation depends only on domain, and compat is independent. `tests/architecture/test_layer_dag.py` checks the allowed layers and rejects module cycles, including imports inside functions.
 - TypeScript frontends share the private, zero-runtime-dependency `@reuleauxcoder/client` package. Its root entry is browser-safe; `/node` is opt-in. Frontends supply their own UI profile. TUI install/build hooks compile the local dependency with the existing toolchain; see `reuleauxcoder-client/README.md`.
 - Domain and presentation code must not import Rich, prompt_toolkit, Textual, or CLI view code.
 - Domain runtime imports must not reach app, extensions, infrastructure or services. Tool contracts and prompt policy live in domain; integration hooks live in `extensions/hooks`. Host factories supply the native shell name and reconstruct subagent services after restoring core history.
@@ -169,7 +170,7 @@ Current CLI behavior:
 
 The relay terminal adapter also uses a persistent RPC client/runtime per peer, while preserving the Go peer's HTTP transport. Bootstrap code owns backend objects; views consume initialization metadata and events. TypeScript's message peer and runtime client work without Node; stream framing and local file reads are separate Node adapters. View disposal does not own runtime shutdown. See `docs/frontend-runtime-boundary.md` for the boundaries, lifecycle and future desktop/VS Code Remote adaptation points.
 
-Built-ins expose explicit `register_actions` and optional `command_panel_spec` contributions under `extensions/command/builtin/`. Each feature owns its parsers, parameter dataclasses, handlers, audit declarations and panel builders. The single `_BUILTIN_COMMAND_FEATURES` catalog pairs actions with panels. The service exposes a metadata-only `ActionCatalog` and immutable `PanelPresentation` data. Panel rows carry typed action requests; selection must not write slash text into the chat buffer. Frontends own cursor, filtering, focus, keyboard handling and framework-specific rendering.
+Built-ins expose explicit `register_actions` and optional `command_panel_spec` contributions under `app/commands/builtin/`. Each feature owns its parsers, parameter dataclasses, handlers, audit declarations and panel builders. The single `_BUILTIN_COMMAND_FEATURES` catalog pairs actions with panels. The service exposes a metadata-only `ActionCatalog` and immutable `PanelPresentation` data. Panel rows carry typed action requests; selection must not write slash text into the chat buffer. Frontends own cursor, filtering, focus, keyboard handling and framework-specific rendering.
 
 `app/ui_events.py` and `app/interaction_contracts.py` own the shared output and request/response contracts. Frontends implement the interaction port; command features must not import interface modules. `infrastructure/rpc` provides bidirectional JSON-RPC 2.0 over complete-message transports. Local CLI/TUI use paired memory transports with real JSON serialization; `rcoder --rpc-stdio` runs the same backend across stdin/stdout. Protocol details and the VS Code Remote attachment model are in `references/reuleauxcoder-rpc-boundary.md`.
 

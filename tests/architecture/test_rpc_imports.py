@@ -18,6 +18,7 @@ import sys
 class Boundary(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, *args):
         forbidden = (
+            'reuleauxcoder.app.commands.builtin',
             'reuleauxcoder.domain.agent.agent',
             'reuleauxcoder.domain.context.manager',
             'reuleauxcoder.services.llm',
