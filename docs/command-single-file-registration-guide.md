@@ -1,6 +1,6 @@
 # 命令与交互面板开发指南
 
-命令功能放在 `reuleauxcoder/extensions/command/builtin/<feature>.py`。
+命令功能放在 `reuleauxcoder/app/commands/builtin/<feature>.py`。
 同一功能的参数模型、解析、处理、交互面板和注册声明应放在一起；
 线性 CLI 和独立 React TUI 通过 JSON-RPC 共用这些行为。
 
@@ -8,8 +8,8 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `extensions/command/builtin/<feature>.py` | Command、parser、handler、`command_panel_spec()`、`register_actions()` |
-| `extensions/command/builtin/__init__.py` | 单一功能清单，将动作注册器与可选面板配对 |
+| `app/commands/builtin/<feature>.py` | Command、parser、handler、`command_panel_spec()`、`register_actions()` |
+| `app/commands/builtin/__init__.py` | 单一功能清单，将动作注册器与可选面板配对 |
 | `app/commands/loader.py` | 创建实例并按清单顺序注册动作 |
 | `app/commands/specs.py` | 动作、触发方式、能力和运行时执行策略 |
 | `app/commands/models.py` | `CommandContext`、`CommandEffect` 和视图请求 |
@@ -36,9 +36,9 @@ _BUILTIN_COMMAND_FEATURES
 
 ## 实现一个命令功能
 
-以 [mode.py](../reuleauxcoder/extensions/command/builtin/mode.py) 为简单示例；
-[model.py](../reuleauxcoder/extensions/command/builtin/model.py) 展示多级选择，
-[skills.py](../reuleauxcoder/extensions/command/builtin/skills.py) 展示切换后保持打开的面板。
+以 [mode.py](../reuleauxcoder/app/commands/builtin/mode.py) 为简单示例；
+[model.py](../reuleauxcoder/app/commands/builtin/model.py) 展示多级选择，
+[skills.py](../reuleauxcoder/app/commands/builtin/skills.py) 展示切换后保持打开的面板。
 
 1. 用 dataclass 定义命令参数。无参数命令可以使用 `EmptyCommand`。
 2. parser 通过 `match_template`、`matches_any` 和参数解析器识别输入，未匹配时返回 `None`。
@@ -81,10 +81,10 @@ return ctx.effect.finish(control="continue", state_changes=view.to_payload())
 
 ## 把功能加入单一清单
 
-在 `extensions/command/builtin/__init__.py` 显式导入贡献函数：
+在 `app/commands/builtin/__init__.py` 显式导入贡献函数：
 
 ```python
-from reuleauxcoder.extensions.command.builtin.mode import (
+from reuleauxcoder.app.commands.builtin.mode import (
     command_panel_spec as mode_panel_spec,
     register_actions as register_mode_actions,
 )

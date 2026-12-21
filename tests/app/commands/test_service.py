@@ -12,8 +12,8 @@ from reuleauxcoder.app.commands.service import CommandService
 from reuleauxcoder.app.commands.shared import EmptyCommand
 from reuleauxcoder.app.commands.specs import ActionDescription, DuringTurnPolicy
 from reuleauxcoder.app.ui_events import UIEventBus
-from reuleauxcoder.extensions.command.builtin.processes import SecureProcessInputCommand
-from reuleauxcoder.extensions.command.builtin.thinking import SetEffortCommand
+from reuleauxcoder.app.commands.builtin.processes import SecureProcessInputCommand
+from reuleauxcoder.app.commands.builtin.thinking import SetEffortCommand
 
 
 PROFILE = UIProfile("tui", "TUI", frozenset(UICapability))

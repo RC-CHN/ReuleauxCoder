@@ -1,4 +1,4 @@
-from reuleauxcoder.extensions.command.builtin import (
+from reuleauxcoder.app.commands.builtin import (
     builtin_command_panel_specs,
     create_builtin_command_panel_registry,
 )

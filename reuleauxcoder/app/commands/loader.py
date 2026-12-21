@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from reuleauxcoder.app.commands.registry import ActionRegistry
-from reuleauxcoder.extensions.command.builtin import builtin_command_registrars
+from reuleauxcoder.app.commands.builtin import builtin_command_registrars
 
 
 def create_builtin_action_registry() -> ActionRegistry:

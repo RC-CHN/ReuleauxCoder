@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from reuleauxcoder.app.commands.models import CommandEffect
 
 from reuleauxcoder.app.commands.shared import EmptyCommand
-from reuleauxcoder.extensions.command.builtin.thinking import (
+from reuleauxcoder.app.commands.builtin.thinking import (
     SetEffortCommand,
     ToggleInlineCommand,
     _handle_effort_set,

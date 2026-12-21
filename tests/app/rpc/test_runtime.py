@@ -7,7 +7,7 @@ from reuleauxcoder.app.commands.requests import ActionRequest
 from reuleauxcoder.app.interaction_contracts import ConfirmRequest, InputTextRequest
 from reuleauxcoder.app.rpc.codec import encode, decode
 from reuleauxcoder.app.ui_events import UIEvent
-from reuleauxcoder.extensions.command.builtin.thinking import SetEffortCommand
+from reuleauxcoder.app.commands.builtin.thinking import SetEffortCommand
 from reuleauxcoder.infrastructure.rpc.peer import RpcError
 
 

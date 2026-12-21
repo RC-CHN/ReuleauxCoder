@@ -9,7 +9,7 @@ from reuleauxcoder.domain.config.models import (
     ContextStrategyOverrides,
     ModelProfileConfig,
 )
-from reuleauxcoder.extensions.command.builtin.model import (
+from reuleauxcoder.app.commands.builtin.model import (
     SetMainModelCommand,
     SetSubModelCommand,
     SwitchModelCommand,
@@ -131,7 +131,7 @@ def test_set_main_model_updates_global_and_runtime(monkeypatch) -> None:
         return "/tmp/config.yaml"
 
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.model.WorkspaceConfigStore.save_active_model_profile",
+        "reuleauxcoder.app.commands.builtin.model.WorkspaceConfigStore.save_active_model_profile",
         fake_save,
     )
 
@@ -170,7 +170,7 @@ def test_set_sub_model_updates_global_sub_profile(monkeypatch) -> None:
         return "/tmp/config.yaml"
 
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.model.WorkspaceConfigStore.save_active_sub_model_profile",
+        "reuleauxcoder.app.commands.builtin.model.WorkspaceConfigStore.save_active_sub_model_profile",
         fake_save,
     )
 

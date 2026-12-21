@@ -4,7 +4,7 @@ import pytest
 import yaml
 
 from reuleauxcoder.app.rpc.codec import decode, encode
-from reuleauxcoder.extensions.command.builtin.skills import command_panel_spec
+from reuleauxcoder.app.commands.builtin.skills import command_panel_spec
 from reuleauxcoder.extensions.skills.models import SkillDisplay
 from reuleauxcoder.extensions.skills.parser import parse_skill_file
 from reuleauxcoder.extensions.skills.service import SkillsService

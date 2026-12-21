@@ -1,4 +1,4 @@
-from reuleauxcoder.extensions.command.builtin.subagent_jobs import (
+from reuleauxcoder.app.commands.builtin.subagent_jobs import (
     ControlSubagentJobCommand,
     ListSubagentJobsCommand,
     _parse_control_job,

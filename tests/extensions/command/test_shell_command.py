@@ -5,7 +5,7 @@ from reuleauxcoder.app.commands.models import CommandEffect
 from reuleauxcoder.app.rpc.codec import encode, decode
 from reuleauxcoder.domain.agent.loop import AgentLoop
 from reuleauxcoder.domain.shell import ShellCatalog, WslDistribution
-from reuleauxcoder.extensions.command.builtin.shell import (
+from reuleauxcoder.app.commands.builtin.shell import (
     ListShells,
     SelectShell,
     _handle_list,

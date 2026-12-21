@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from reuleauxcoder.app.commands.models import CommandEffect
 
 from reuleauxcoder.domain.config.models import ApprovalConfig, Config, ModeConfig
-from reuleauxcoder.extensions.command.builtin.mode import (
+from reuleauxcoder.app.commands.builtin.mode import (
     SwitchModeCommand,
     _handle_switch_mode,
 )

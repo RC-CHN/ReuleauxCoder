@@ -10,53 +10,53 @@ from reuleauxcoder.app.commands.panels import (
     CommandPanelSpec,
 )
 from reuleauxcoder.app.commands.registry import ActionRegistry
-from reuleauxcoder.extensions.command.builtin.compact import (
+from reuleauxcoder.app.commands.builtin.compact import (
     register_actions as register_compact_actions,
 )
-from reuleauxcoder.extensions.command.builtin.goal import (
+from reuleauxcoder.app.commands.builtin.goal import (
     command_panel_spec as goal_panel_spec,
     register_actions as register_goal_actions,
 )
-from reuleauxcoder.extensions.command.builtin.approval import (
+from reuleauxcoder.app.commands.builtin.approval import (
     command_panel_spec as approval_panel_spec,
     register_actions as register_approval_actions,
 )
-from reuleauxcoder.extensions.command.builtin.mcp import (
+from reuleauxcoder.app.commands.builtin.mcp import (
     command_panel_spec as mcp_panel_spec,
     register_actions as register_mcp_actions,
 )
-from reuleauxcoder.extensions.command.builtin.mode import (
+from reuleauxcoder.app.commands.builtin.mode import (
     command_panel_spec as mode_panel_spec,
     register_actions as register_mode_actions,
 )
-from reuleauxcoder.extensions.command.builtin.model import (
+from reuleauxcoder.app.commands.builtin.model import (
     command_panel_spec as model_panel_spec,
     register_actions as register_model_actions,
 )
-from reuleauxcoder.extensions.command.builtin.processes import (
+from reuleauxcoder.app.commands.builtin.processes import (
     command_panel_spec as processes_panel_spec,
     register_actions as register_process_actions,
 )
-from reuleauxcoder.extensions.command.builtin.sessions import (
+from reuleauxcoder.app.commands.builtin.sessions import (
     command_panel_spec as sessions_panel_spec,
     register_actions as register_session_actions,
 )
-from reuleauxcoder.extensions.command.builtin.skills import (
+from reuleauxcoder.app.commands.builtin.skills import (
     command_panel_spec as skills_panel_spec,
     register_actions as register_skill_actions,
 )
-from reuleauxcoder.extensions.command.builtin.shell import (
+from reuleauxcoder.app.commands.builtin.shell import (
     command_panel_spec as shell_panel_spec,
     register_actions as register_shell_actions,
 )
-from reuleauxcoder.extensions.command.builtin.subagent_jobs import (
+from reuleauxcoder.app.commands.builtin.subagent_jobs import (
     command_panel_spec as subagent_jobs_panel_spec,
     register_actions as register_subagent_job_actions,
 )
-from reuleauxcoder.extensions.command.builtin.system import (
+from reuleauxcoder.app.commands.builtin.system import (
     register_actions as register_system_actions,
 )
-from reuleauxcoder.extensions.command.builtin.thinking import (
+from reuleauxcoder.app.commands.builtin.thinking import (
     command_panel_spec as thinking_panel_spec,
     register_actions as register_thinking_actions,
 )

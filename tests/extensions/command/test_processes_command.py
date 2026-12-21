@@ -16,7 +16,7 @@ from reuleauxcoder.app.interaction_contracts import ConfirmResponse, InputTextRe
 from reuleauxcoder.app.ui_events import UIEventBus
 from reuleauxcoder.domain.process import ProcessState
 from reuleauxcoder.domain.process_manager import ProcessManager
-from reuleauxcoder.extensions.command.builtin.processes import (
+from reuleauxcoder.app.commands.builtin.processes import (
     ControlProcessCommand,
     ListProcessesCommand,
     SecureProcessInputCommand,

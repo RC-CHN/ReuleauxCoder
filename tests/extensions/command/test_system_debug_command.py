@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from reuleauxcoder.app.commands.models import CommandEffect
 
 from reuleauxcoder.domain.config.models import Config
-from reuleauxcoder.extensions.command.builtin.system import (
+from reuleauxcoder.app.commands.builtin.system import (
     _handle_config,
     _handle_debug,
     _parse_config,

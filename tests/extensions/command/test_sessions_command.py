@@ -13,7 +13,7 @@ from reuleauxcoder.domain.config.models import ApprovalConfig, Config
 from reuleauxcoder.domain.hooks.registry import HookRegistry
 from reuleauxcoder.domain.extensions import LifecycleCoordinator
 from reuleauxcoder.domain.session.models import Session, SessionRuntimeState
-from reuleauxcoder.extensions.command.builtin.sessions import (
+from reuleauxcoder.app.commands.builtin.sessions import (
     ListSessionsCommand,
     NewSessionCommand,
     ResumeSessionCommand,

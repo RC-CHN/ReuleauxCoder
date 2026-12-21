@@ -4,7 +4,7 @@ from reuleauxcoder.app.commands.models import CommandEffect
 from reuleauxcoder.app.commands.registry import ActionRegistry
 from reuleauxcoder.app.commands.capabilities import UICapability, UIProfile
 from reuleauxcoder.domain.context.summary import CompactionError
-from reuleauxcoder.extensions.command.builtin.compact import (
+from reuleauxcoder.app.commands.builtin.compact import (
     CompactContextCommand, _handle_compact, register_actions,
 )
 

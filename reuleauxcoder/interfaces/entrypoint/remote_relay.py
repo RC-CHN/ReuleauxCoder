@@ -29,7 +29,7 @@ from reuleauxcoder.app.rpc.client import RuntimeClient
 from reuleauxcoder.app.rpc.server import RuntimeServer
 from reuleauxcoder.infrastructure.rpc.peer import RpcPeer
 from reuleauxcoder.infrastructure.rpc.transport import MemoryTransport
-from reuleauxcoder.interfaces.entrypoint.rpc import LocalConnection
+from reuleauxcoder.interfaces.entrypoint.local_rpc import LocalConnection
 from reuleauxcoder.interfaces.entrypoint.session_lifecycle import (
     observe_session_callback,
 )

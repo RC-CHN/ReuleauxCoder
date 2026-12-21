@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from reuleauxcoder.app.commands.models import CommandEffect
 
 from reuleauxcoder.domain.config.models import ApprovalConfig, Config
-from reuleauxcoder.extensions.command.builtin.mcp import (
+from reuleauxcoder.app.commands.builtin.mcp import (
     ToggleMCPServerCommand,
     _handle_show_mcp_servers,
     _handle_toggle_mcp_server,
@@ -76,11 +76,11 @@ def test_toggle_mcp_local_runtime_emits_success_and_refreshes(monkeypatch) -> No
             }
 
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.mcp.toggle_mcp_server",
+        "reuleauxcoder.app.commands.builtin.mcp.toggle_mcp_server",
         lambda server_name, enabled, agent, config: FakeResult(),
     )
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.mcp.build_mcp_servers_view",
+        "reuleauxcoder.app.commands.builtin.mcp.build_mcp_servers_view",
         lambda config, agent: FakeView(),
     )
 

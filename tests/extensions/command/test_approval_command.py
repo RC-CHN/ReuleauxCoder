@@ -9,7 +9,7 @@ from reuleauxcoder.domain.config.models import (
 from reuleauxcoder.domain.hooks import HookPoint
 from reuleauxcoder.extensions.hooks.builtin import ToolPolicyGuardHook
 from reuleauxcoder.domain.hooks.registry import HookRegistry
-from reuleauxcoder.extensions.command.builtin.approval import (
+from reuleauxcoder.app.commands.builtin.approval import (
     SetApprovalRuleCommand,
     SetGlobalApprovalRuleCommand,
     UnsetApprovalRuleCommand,
@@ -23,7 +23,6 @@ from reuleauxcoder.extensions.command.builtin.approval import (
     _parse_unset_approval,
 )
 from reuleauxcoder.infrastructure.yaml.loader import load_yaml_config
-from reuleauxcoder.services.config.loader import ConfigLoader
 
 
 def _build_ctx() -> SimpleNamespace:
@@ -70,7 +69,7 @@ def test_set_global_approval_rule_updates_config_and_runtime(monkeypatch) -> Non
         return "/tmp/config.yaml"
 
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.approval.WorkspaceConfigStore.save_approval_config",
+        "reuleauxcoder.app.commands.builtin.approval.WorkspaceConfigStore.save_approval_config",
         fake_save,
     )
 
@@ -94,11 +93,7 @@ def test_set_global_approval_rule_updates_config_and_runtime(monkeypatch) -> Non
 
 def test_set_global_approval_rule_replaces_same_target(tmp_path, monkeypatch) -> None:
     workspace_config = tmp_path / ".rcoder" / "config.yaml"
-    monkeypatch.setattr(
-        ConfigLoader,
-        "WORKSPACE_CONFIG_PATH",
-        workspace_config,
-    )
+    monkeypatch.chdir(tmp_path)
     ctx = _build_ctx()
     ctx.config.approval.rules = [ApprovalRuleConfig(tool_name="shell", action="deny")]
 
@@ -154,7 +149,7 @@ def test_unset_global_approval_rule_removes_and_saves(monkeypatch) -> None:
         return "/tmp/config.yaml"
 
     monkeypatch.setattr(
-        "reuleauxcoder.extensions.command.builtin.approval.WorkspaceConfigStore.save_approval_config",
+        "reuleauxcoder.app.commands.builtin.approval.WorkspaceConfigStore.save_approval_config",
         fake_save,
     )
     _handle_set_global_approval_rule(
