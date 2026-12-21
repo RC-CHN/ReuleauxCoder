@@ -453,3 +453,39 @@ def test_is_example_config_detects_example_flag() -> None:
     assert not ConfigLoader._is_example_config({"meta": {}})
     assert not ConfigLoader._is_example_config({"meta": {"example": False}})
     assert not ConfigLoader._is_example_config({"models": {"profiles": {}}})
+
+
+def test_parse_config_default_approval_rules_allow_builtin_workspace_tools() -> None:
+    loader = ConfigLoader()
+    config = loader._parse_config(
+        {"models": {"profiles": {"main": {"model": "gpt-4o", "api_key": "key"}}}}
+    )
+    rules_by_tool = {
+        rule.tool_name: rule.action
+        for rule in config.approval.rules
+        if rule.tool_name is not None and rule.tool_source is None
+    }
+    assert config.approval.default_mode == "require_approval"
+    for tool_name in (
+        "web_fetch",
+        "web_search",
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "shell",
+        "shell_session",
+        "spawn_agent",
+    ):
+        assert rules_by_tool[tool_name] == "allow"
+    assert any(
+        rule.tool_source == "mcp"
+        and rule.mcp_server == "filesystem"
+        and rule.action == "warn"
+        for rule in config.approval.rules
+    )
+    assert any(
+        rule.tool_source == "mcp"
+        and rule.mcp_server is None
+        and rule.action == "require_approval"
+        for rule in config.approval.rules
+    )

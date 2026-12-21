@@ -194,8 +194,8 @@ approval:
 
 | 工具 | 动作 |
 |------|------|
-| `read_file`, `glob`, `grep` | `allow` |
-| `write_file`, `edit_file`, `bash`, `agent` | `require_approval` |
+| `read_file`, `view_image`, `glob`, `grep`, `list_file`, `lsp*`, `web_*` | `allow` |
+| `write_file`, `edit_file`, `apply_patch`, `shell`, `shell_session`, `spawn_agent` | `allow`（工作区外写仍强制审批；高危 shell 命令仍由 `ShellDangerousCommandPolicy` 拦截） |
 | MCP 工具 (通用) | `require_approval` |
 | MCP `filesystem` server | `warn` |
 

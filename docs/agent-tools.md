@@ -129,6 +129,6 @@
 - `expected_revisions` 可省略。提供时 key 必须是 patch 中的原始路径，value 是完整 SHA-256；未知路径、格式错误或哈希不匹配都在写入前失败。
 - 即使未提供显式哈希，工具也会保存当前 snapshot，并通过 `write_text_verified` 在每次写入时再次检查 revision。
 - 最多 20 个文件、每个文件 200 个 hunk、总 patch 256,000 字符。所有文件先解析和预检，但写入不是全局事务。若后续文件发生外部竞争，结果列出 `applied_files`、`failed_file` 和 `unattempted_files`；已写文件不会伪装成已回滚。
-- 默认审批策略为 `require_approval`。子 Agent 调用时沿用父级策略并提供 `reason`。成功后每个文件都由现有 LSP edit observer 获取有界诊断；诊断超时不会改变已成功的写入结果。
+- 默认审批策略为 `allow`（工作区外写入仍强制人工审批）。子 Agent 调用时沿用父级策略并提供 `reason`。成功后每个文件都由现有 LSP edit observer 获取有界诊断；诊断超时不会改变已成功的写入结果。
 
 多文件结果在 `file_results` 中给出每个文件的 receipt 和 diff，并使用 `resolved_paths` 驱动诊断。单文件结果保留现有 `diff` 和 `mutation_receipt` 形状。
