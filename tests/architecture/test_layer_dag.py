@@ -156,9 +156,13 @@ def test_subagent_modules_import_downward_even_for_type_checking():
 
 
 def test_lsp_modules_import_downward_even_for_type_checking():
+    above_client = {"status", "diagnostics_store", "transport_pool", "manager"}
     _assert_downward_imports(
         "reuleauxcoder.extensions.lsp",
         {
+            "errors": above_client | {"client", "protocol"},
+            "protocol": above_client | {"client"},
+            "client": above_client,
             "status": {"manager", "diagnostics_store", "transport_pool"},
             "diagnostics_store": {"manager", "transport_pool"},
             "transport_pool": {"manager", "diagnostics_store"},
