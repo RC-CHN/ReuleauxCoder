@@ -1,376 +1,64 @@
-"""LSP Client — JSON-RPC over stdio subprocess.
-
-Implements a minimal LSP client (~400 lines self-contained, no external
-LSP library).  Communication is async via asyncio subprocess pipes.
-
-Key lifecycle:
-  1. spawn(cmd, args, language_id, workspace_root) → start child process
-  2. initialize request → server capabilities response → send initialized
-  3. didOpen (first file) or didChange (subsequent files)
-  4. Wait for publishDiagnostics notification (background)
-  5. Active tool requests (textDocument/definition, references, etc.)
-"""
+"""Asynchronous LSP client over JSON-RPC subprocess pipes."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
-import subprocess
-import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reuleauxcoder.extensions.lsp.diagnostics import SEVERITY_ERROR, Diagnostic
+from reuleauxcoder.extensions.lsp import protocol
+from reuleauxcoder.extensions.lsp.diagnostics import (
+    Diagnostic,
+    SEVERITY_ERROR as SEVERITY_ERROR,
+)
+from reuleauxcoder.extensions.lsp.errors import (
+    ABORT_TIMEOUT,
+    INITIALIZE_TIMEOUT,
+    LSP_PROTOCOL_VERSION,
+    LSP_STDERR_TAIL_BYTES as LSP_STDERR_TAIL_BYTES,
+    LspClientError,
+    LspDocumentChangedDuringRead as LspDocumentChangedDuringRead,
+    LspDocumentCloseError as LspDocumentCloseError,
+    LspDocumentDecodeError as LspDocumentDecodeError,
+    LspDocumentReadError as LspDocumentReadError,
+    LspDocumentStatError as LspDocumentStatError,
+    LspDocumentTooLarge as LspDocumentTooLarge,
+    LspFailureFacts as LspFailureFacts,
+    LspProtocolDecodeError as LspProtocolDecodeError,
+    LspProtocolFramingError,
+    LspProtocolMessageError,
+    LspRequestCancelled as LspRequestCancelled,
+    LspRequestTimedOut,
+    LspServerError,
+    LspServerUnavailable as LspServerUnavailable,
+    LspStderrCapture,
+    LspStderrMetadata as LspStderrMetadata,
+    LspStderrSnapshot,
+    MAX_LSP_FILE_SIZE_BYTES as MAX_LSP_FILE_SIZE_BYTES,
+    MAX_LSP_MESSAGE_BYTES as MAX_LSP_MESSAGE_BYTES,
+    REQUEST_TIMEOUT,
+    SHUTDOWN_TIMEOUT,
+    _CREATE_NEW_PROCESS_GROUP,
+    _FORCE_CLOSE_RESERVE,
+    _KNOWN_LAUNCHER_NAMES as _KNOWN_LAUNCHER_NAMES,
+    _MAX_PROTOCOL_ERROR_CODE as _MAX_PROTOCOL_ERROR_CODE,
+    _MIN_PROTOCOL_ERROR_CODE as _MIN_PROTOCOL_ERROR_CODE,
+    _PROCESS_EXIT_POLL_INTERVAL,
+    _STDERR_READ_BYTES,
+    _UNEXPECTED_EXIT_STDERR_GRACE,
+    _safe_failure_value as _safe_failure_value,
+    _safe_launcher_name,
+    _safe_protocol_error_code,
+    render_lsp_failure as render_lsp_failure,
+)
 from reuleauxcoder.extensions.lsp.registry import LanguageId, get_language_id_string
 
 logger = logging.getLogger(__name__)
-
-# === Constants ===
-
-# Max file size for LSP analysis (matches zenfun-code limit)
-MAX_LSP_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
-
-# Default timeouts
-INITIALIZE_TIMEOUT = 30.0  # seconds — initial indexing can be slow
-REQUEST_TIMEOUT = 10.0  # seconds — per-request timeout for active tools
-ABORT_TIMEOUT = 1.0
-SHUTDOWN_TIMEOUT = 5.0
-_FORCE_CLOSE_RESERVE = 0.25
-_PROCESS_EXIT_POLL_INTERVAL = 0.05
-_UNEXPECTED_EXIT_STDERR_GRACE = 0.25
-LSP_STDERR_TAIL_BYTES = 64 * 1024
-_STDERR_READ_BYTES = 8 * 1024
-MAX_LSP_MESSAGE_BYTES = 16 * 1024 * 1024
-_MIN_PROTOCOL_ERROR_CODE = -(2**31)
-_MAX_PROTOCOL_ERROR_CODE = 2**31 - 1
-_KNOWN_LAUNCHER_NAMES = frozenset({"npx", "rust-analyzer", "gopls", "clangd", "node"})
-_CREATE_NEW_PROCESS_GROUP = getattr(
-    subprocess,
-    "CREATE_NEW_PROCESS_GROUP",
-    0x00000200,
-)
-
-# LSP protocol version
-LSP_PROTOCOL_VERSION = "2.0"
-
-
-def _safe_failure_value(value: str, fallback: str = "unknown") -> str:
-    safe = "".join(
-        character
-        for character in value
-        if character.isascii() and (character.isalnum() or character in {"_", "-", "."})
-    )[:128]
-    return safe or fallback
-
-
-def _safe_protocol_error_code(value: object) -> int | None:
-    if (
-        type(value) is int
-        and _MIN_PROTOCOL_ERROR_CODE <= value <= _MAX_PROTOCOL_ERROR_CODE
-    ):
-        return value
-    return None
-
-
-def _reject_nonfinite_json(_value: str) -> None:
-    raise ValueError("non-finite JSON number")
-
-
-def _safe_launcher_name(command: str) -> str:
-    name = Path(command).name
-    return name if name in _KNOWN_LAUNCHER_NAMES else "configured-launcher"
-
-
-@dataclass(frozen=True, slots=True)
-class LspFailureFacts:
-    """Immutable, content-free facts captured at the causal failure boundary."""
-
-    phase: str
-    error_type: str
-    language: str | None = None
-    root_hash: str | None = None
-    state: str | None = None
-    generation: int | None = None
-    launcher: str | None = None
-    transport_error_phase: str | None = None
-    transport_error_type: str | None = None
-    transport_observation_error_type: str | None = None
-    protocol_error_code: int | None = None
-    return_code: int | None = None
-    retry_scheduled: bool = False
-    stderr_ref: str | None = None
-    stderr_bytes: int | None = None
-    stderr_truncated: bool = False
-    stderr_finalized: bool | None = None
-    stderr_read_error_type: str | None = None
-    stderr_cleanup_operation: str | None = None
-    stderr_cleanup_error_type: str | None = None
-    stderr_metadata_error_type: str | None = None
-    secondary_error_operation: str | None = None
-    secondary_error_type: str | None = None
-    failure_projection_error_type: str | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "protocol_error_code",
-            _safe_protocol_error_code(self.protocol_error_code),
-        )
-
-    def render(self) -> str:
-        fields = [
-            f"phase={_safe_failure_value(self.phase)}",
-            f"error_type={_safe_failure_value(self.error_type, 'Error')}",
-        ]
-        for name, value in (
-            ("language", self.language),
-            ("root_hash", self.root_hash),
-            ("state", self.state),
-            ("generation", self.generation),
-            ("launcher", self.launcher),
-            ("transport_phase", self.transport_error_phase),
-            ("transport_error_type", self.transport_error_type),
-            ("transport_observation_error_type", self.transport_observation_error_type),
-            ("protocol_error_code", self.protocol_error_code),
-            ("return_code", self.return_code),
-            ("stderr_ref", self.stderr_ref),
-            ("stderr_bytes", self.stderr_bytes),
-            ("stderr_read_error_type", self.stderr_read_error_type),
-            ("stderr_cleanup_operation", self.stderr_cleanup_operation),
-            ("stderr_cleanup_error_type", self.stderr_cleanup_error_type),
-            ("stderr_metadata_error_type", self.stderr_metadata_error_type),
-            ("secondary_error_operation", self.secondary_error_operation),
-            ("secondary_error_type", self.secondary_error_type),
-            ("failure_projection_error_type", self.failure_projection_error_type),
-        ):
-            if value is not None:
-                rendered = (
-                    _safe_failure_value(value) if isinstance(value, str) else str(value)
-                )
-                fields.append(f"{name}={rendered}")
-        if self.retry_scheduled:
-            fields.append("retry_scheduled=true")
-        if self.stderr_truncated:
-            fields.append("stderr_truncated=true")
-        if self.stderr_ref is not None:
-            if self.stderr_finalized is False:
-                fields.append("stderr_pending=true")
-            elif self.stderr_finalized is None:
-                fields.append("stderr_finalized=unknown")
-        return "LSP request failed (" + ", ".join(fields) + ")"
-
-
-def render_lsp_failure(
-    facts: LspFailureFacts,
-    *,
-    fallback_phase: str,
-    fallback_error_type: str,
-) -> str:
-    """Render failure facts without letting projection become a fatal fault."""
-    try:
-        return facts.render()
-    except Exception as projection_error:
-        return (
-            "LSP request failed "
-            f"(phase={_safe_failure_value(fallback_phase)}, "
-            f"error_type={_safe_failure_value(fallback_error_type, 'Error')}, "
-            "failure_projection_error_type="
-            f"{_safe_failure_value(type(projection_error).__name__, 'Error')})"
-        )
-
-
-class LspClientError(Exception):
-    """Raised when the LSP client encounters a fatal error."""
-
-    failure_facts: LspFailureFacts | None = None
-
-
-class LspServerError(LspClientError):
-    """A server-declared JSON-RPC error without its untrusted message text."""
-
-    def __init__(self, code: int | None) -> None:
-        self.code = _safe_protocol_error_code(code)
-        rendered = str(self.code) if self.code is not None else "unknown"
-        super().__init__(f"LSP server returned error code {rendered}")
-
-
-class LspRequestTimedOut(LspClientError):
-    """Raised when an end-to-end LSP operation exhausts its deadline."""
-
-
-class LspRequestCancelled(LspClientError):
-    """Raised when the caller abandons an in-flight LSP operation."""
-
-
-class LspServerUnavailable(LspClientError):
-    """Raised when no usable transport can serve the requested file."""
-
-
-class LspDocumentStatError(LspClientError):
-    """Raised when document metadata cannot be read safely."""
-
-
-class LspDocumentReadError(LspClientError):
-    """Raised when document bytes cannot be read safely."""
-
-
-class LspDocumentDecodeError(LspClientError):
-    """Raised when document bytes are not valid UTF-8."""
-
-
-class LspDocumentTooLarge(LspClientError):
-    """Raised before syncing a document beyond the configured size bound."""
-
-
-class LspDocumentChangedDuringRead(LspClientError):
-    """Raised when a document cannot be read as one stable snapshot."""
-
-
-class LspDocumentCloseError(LspClientError):
-    """Raised when a successfully read document handle cannot be closed."""
-
-
-class LspProtocolFramingError(LspClientError):
-    """Raised when an incoming JSON-RPC frame is invalid or oversized."""
-
-
-class LspProtocolDecodeError(LspClientError):
-    """Raised when an incoming JSON-RPC body cannot be decoded."""
-
-
-class LspProtocolMessageError(LspClientError):
-    """Raised when a decoded JSON-RPC value has an invalid shape."""
-
-
-@dataclass(frozen=True, slots=True)
-class LspStderrSnapshot:
-    """Raw in-memory stderr state; callers must sanitize before projection."""
-
-    text: str = field(repr=False)
-    total_bytes: int
-    truncated: bool
-    finalized: bool
-    read_error: str | None = field(default=None, repr=False)
-    cleanup_error: str | None = field(default=None, repr=False)
-    read_error_type: str | None = None
-    cleanup_operation: str | None = None
-    cleanup_error_type: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class LspStderrMetadata:
-    """Content-free stderr counters safe for ordinary projections."""
-
-    total_bytes: int
-    truncated: bool
-    tail_available: bool
-    finalized: bool
-    read_error_type: str | None = None
-    cleanup_operation: str | None = None
-    cleanup_error_type: str | None = None
-
-
-class LspStderrCapture:
-    """Raw live capture handle; never serialize this object or its snapshots."""
-
-    def __init__(self, max_bytes: int = LSP_STDERR_TAIL_BYTES) -> None:
-        self._max_bytes = max_bytes
-        self._tail = bytearray()
-        self._total_bytes = 0
-        self._read_error: str | None = None
-        self._cleanup_error: str | None = None
-        self._read_error_type: str | None = None
-        self._cleanup_operation: str | None = None
-        self._cleanup_error_type: str | None = None
-        self._finalized = False
-        self._lock = threading.Lock()
-
-    def append(self, chunk: bytes) -> None:
-        if not chunk:
-            return
-        with self._lock:
-            self._total_bytes += len(chunk)
-            self._tail.extend(chunk)
-            excess = len(self._tail) - self._max_bytes
-            if excess > 0:
-                del self._tail[:excess]
-
-    def record_error(self, error: BaseException | str) -> None:
-        if isinstance(error, BaseException):
-            detail = f"{type(error).__name__}: {error}"
-            error_type = type(error).__name__
-        else:
-            detail = error
-            error_type = "StderrDrainIncomplete"
-        bounded = " ".join(detail.split())[:256] or "stderr reader failed"
-        with self._lock:
-            if self._read_error is None:
-                self._read_error = bounded
-                self._read_error_type = error_type
-
-    def record_cleanup_error(self, operation: str, error: BaseException) -> None:
-        safe_operation = (
-            "".join(
-                character
-                for character in operation
-                if character.isascii()
-                and (character.isalnum() or character in {"_", "-"})
-            )[:64]
-            or "stderr_cleanup"
-        )
-        bounded = f"{safe_operation}: {type(error).__name__}"[:128]
-        with self._lock:
-            if self._cleanup_error is None:
-                self._cleanup_error = bounded
-                self._cleanup_operation = safe_operation
-                self._cleanup_error_type = type(error).__name__
-
-    def mark_finalized(self) -> None:
-        """Mark that no further stderr bytes can be captured."""
-        with self._lock:
-            self._finalized = True
-
-    def snapshot(self) -> LspStderrSnapshot:
-        with self._lock:
-            raw = bytes(self._tail)
-            total_bytes = self._total_bytes
-            read_error = self._read_error
-            cleanup_error = self._cleanup_error
-            read_error_type = self._read_error_type
-            cleanup_operation = self._cleanup_operation
-            cleanup_error_type = self._cleanup_error_type
-            finalized = self._finalized
-        return LspStderrSnapshot(
-            text=raw.decode("utf-8", errors="replace"),
-            total_bytes=total_bytes,
-            truncated=total_bytes > len(raw),
-            finalized=finalized,
-            read_error=read_error,
-            cleanup_error=cleanup_error,
-            read_error_type=read_error_type,
-            cleanup_operation=cleanup_operation,
-            cleanup_error_type=cleanup_error_type,
-        )
-
-    def metadata(self) -> LspStderrMetadata:
-        """Read counters and typed failures without copying or decoding raw text."""
-        with self._lock:
-            retained_bytes = len(self._tail)
-            return LspStderrMetadata(
-                total_bytes=self._total_bytes,
-                truncated=self._total_bytes > retained_bytes,
-                tail_available=retained_bytes > 0,
-                finalized=self._finalized,
-                read_error_type=self._read_error_type,
-                cleanup_operation=self._cleanup_operation,
-                cleanup_error_type=self._cleanup_error_type,
-            )
 
 
 class LspClient:
@@ -509,10 +197,7 @@ class LspClient:
     async def initialize(
         self, init_opts: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        """Perform the LSP initialize handshake.
-
-        Returns the server capabilities dict.
-        """
+        """Perform the LSP initialize handshake and return the response."""
         if self._process is None:
             raise LspClientError("Cannot initialize: server not spawned")
 
@@ -556,10 +241,7 @@ class LspClient:
         await self._send_notification("initialized", {})
 
         self._initialized = True
-        logger.info(
-            "LSP server initialized: lang=%s",
-            self._language_id_string,
-        )
+        logger.info("LSP server initialized: lang=%s", self._language_id_string)
         return capabilities
 
     # === Document Sync ===
@@ -698,15 +380,9 @@ class LspClient:
             return
         if deadline_at is None:
             deadline_at = time.monotonic() + SHUTDOWN_TIMEOUT
-        graceful_deadline = max(
-            time.monotonic(),
-            deadline_at - _FORCE_CLOSE_RESERVE,
-        )
+        graceful_deadline = max(time.monotonic(), deadline_at - _FORCE_CLOSE_RESERVE)
 
-        logger.info(
-            "Shutting down LSP server for %s",
-            self._language_id_string,
-        )
+        logger.info("Shutting down LSP server for %s", self._language_id_string)
 
         try:
             remaining = graceful_deadline - time.monotonic()
@@ -787,10 +463,7 @@ class LspClient:
             graceful_remaining = max(0.0, remaining - _FORCE_CLOSE_RESERVE)
             if graceful_remaining > 0:
                 with suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(
-                        process.wait(),
-                        timeout=graceful_remaining,
-                    )
+                    await asyncio.wait_for(process.wait(), timeout=graceful_remaining)
             if process.returncode is None:
                 with suppress(ProcessLookupError):
                     process.kill()
@@ -906,9 +579,7 @@ class LspClient:
 
     async def _write_message(self, message: dict[str, Any]) -> None:
         """Write a JSON-RPC message to the server's stdin."""
-        body = json.dumps(message, ensure_ascii=False)
-        header = f"Content-Length: {len(body.encode('utf-8'))}\r\n\r\n"
-        frame = (header + body).encode("utf-8")
+        frame = protocol.encode_message(message)
         async with self._stdin_write_lock:
             process = self._process
             if process is None or process.stdin is None:
@@ -1023,12 +694,7 @@ class LspClient:
             )
 
     async def _read_responses(self) -> None:
-        """Continuously read JSON-RPC messages from the server's stdout.
-
-        This runs as a background task for the lifetime of the client.
-        Dispatches responses to pending futures and handles notifications
-        (publishDiagnostics).
-        """
+        """Read and dispatch JSON-RPC messages until EOF or transport failure."""
         if self._process is None or self._process.stdout is None:
             return
 
@@ -1048,39 +714,11 @@ class LspClient:
                 except asyncio.IncompleteReadError:
                     failure_reason = "server stdout closed"
                     logger.debug(
-                        "LSP server stdout closed (lang=%s)",
-                        self._language_id_string,
+                        "LSP server stdout closed (lang=%s)", self._language_id_string
                     )
                     return
 
-                try:
-                    header = header_bytes[:-4].decode("ascii")
-                except UnicodeDecodeError as error:
-                    raise LspProtocolFramingError(
-                        "LSP response header is not ASCII"
-                    ) from error
-                content_lengths: list[int] = []
-                for hdr_line in header.split("\r\n"):
-                    if hdr_line.lower().startswith("content-length:"):
-                        try:
-                            content_lengths.append(
-                                int(hdr_line.split(":", 1)[1].strip())
-                            )
-                        except ValueError as error:
-                            raise LspProtocolFramingError(
-                                "LSP response Content-Length is invalid"
-                            ) from error
-
-                if len(content_lengths) != 1:
-                    raise LspProtocolFramingError(
-                        "LSP response must contain one Content-Length"
-                    )
-                content_length = content_lengths[0]
-                if not 0 < content_length <= MAX_LSP_MESSAGE_BYTES:
-                    raise LspProtocolFramingError(
-                        "LSP response Content-Length is outside the safe bound"
-                    )
-
+                content_length = protocol.parse_content_length(header_bytes)
                 try:
                     body_bytes = await stdout.readexactly(content_length)
                 except asyncio.CancelledError:
@@ -1093,21 +731,7 @@ class LspClient:
                     )
                     return
 
-                try:
-                    body = json.loads(
-                        body_bytes.decode("utf-8"),
-                        parse_constant=_reject_nonfinite_json,
-                    )
-                except (UnicodeDecodeError, ValueError) as error:
-                    raise LspProtocolDecodeError(
-                        "LSP response body is not valid UTF-8 JSON"
-                    ) from error
-                if not isinstance(body, dict):
-                    raise LspProtocolMessageError(
-                        "LSP response body must be a JSON object"
-                    )
-
-                self._dispatch_message(body)
+                self._dispatch_message(protocol.decode_message(body_bytes))
         except Exception as error:
             failure_reason = f"response reader error: {type(error).__name__}"
             logger.debug(
@@ -1119,10 +743,7 @@ class LspClient:
                 # Give asyncio's subprocess transport one event-loop turn to
                 # publish a concrete return code before the EOF fallback.
                 await asyncio.sleep(0)
-                self._report_transport_failure(
-                    failure_reason,
-                    process.returncode,
-                )
+                self._report_transport_failure(failure_reason, process.returncode)
                 self._force_kill_failed_process(
                     process,
                     operation="response_reader_force_kill_failed",
@@ -1169,60 +790,22 @@ class LspClient:
 
     def _dispatch_message(self, message: dict[str, Any]) -> None:
         """Route an incoming JSON-RPC message."""
-        if message.get("jsonrpc") != LSP_PROTOCOL_VERSION:
-            raise LspProtocolMessageError("LSP message has an invalid jsonrpc version")
-
-        has_id = "id" in message
-        req_id = message.get("id")
-        has_method = "method" in message
-        method = message.get("method")
-
-        if has_method:
-            if not isinstance(method, str) or not method:
-                raise LspProtocolMessageError("LSP method must be a non-empty string")
-            if "result" in message or "error" in message:
-                raise LspProtocolMessageError(
-                    "LSP request or notification cannot contain a response payload"
-                )
-            if not has_id:
-                if method == "textDocument/publishDiagnostics":
-                    params = message.get("params", {})
-                    if not isinstance(params, dict):
-                        raise LspProtocolMessageError(
-                            "LSP diagnostics params must be a JSON object"
-                        )
-                    self._handle_publish_diagnostics(params)
-                return
-            if not (type(req_id) is int or isinstance(req_id, str)):
-                raise LspProtocolMessageError("LSP server request id is invalid")
+        protocol.validate_message(message)
+        if "method" in message:
+            method = message["method"]
             params = message.get("params", {})
-            if not isinstance(params, dict):
-                raise LspProtocolMessageError(
-                    "LSP server request params must be a JSON object"
-                )
-            self._handle_server_request(
-                req_id,
-                method,
-                params,
-            )
+            if "id" in message:
+                self._handle_server_request(message["id"], method, params)
+            elif method == "textDocument/publishDiagnostics":
+                self._handle_publish_diagnostics(params)
             return
 
-        if not has_id or type(req_id) is not int:
-            raise LspProtocolMessageError("LSP response id must be an integer")
-        has_error = "error" in message
-        has_result = "result" in message
-        if has_error == has_result:
-            raise LspProtocolMessageError(
-                "LSP response must contain exactly one of result or error"
-            )
-        if has_error and not isinstance(message["error"], dict):
-            raise LspProtocolMessageError("LSP response error must be a JSON object")
-
+        req_id = message["id"]
         future = self._pending.get(req_id)
         if future is None or future.done():
             return
         self._pending.pop(req_id, None)
-        if has_error:
+        if "error" in message:
             code = _safe_protocol_error_code(message["error"].get("code"))
             future.set_exception(LspServerError(code))
         else:
@@ -1251,9 +834,7 @@ class LspClient:
                 current_version,
             )
             return
-        diagnostics_raw = params.get("diagnostics")
-
-        items = self._decode_diagnostics(diagnostics_raw)
+        items = self._decode_diagnostics(params.get("diagnostics"))
 
         # publishDiagnostics is a full replacement for this document. Keeping
         # the key for an empty list is essential: it signals that stale errors
@@ -1292,8 +873,7 @@ class LspClient:
         if kind == "unchanged":
             items = list(self._diagnostics_snapshots.get(uri, []))
         elif kind == "full":
-            raw_items = result.get("items")
-            items = self._decode_diagnostics(raw_items)
+            items = self._decode_diagnostics(result.get("items"))
         else:
             raise LspProtocolMessageError("LSP pull diagnostics kind is invalid")
         result_id = result.get("resultId")
@@ -1308,141 +888,6 @@ class LspClient:
         self._diagnostic_generations[uri] = self._diagnostic_generations.get(uri, 0) + 1
         self._diagnostic_document_versions[uri] = self._document_versions.get(uri, 0)
         self._diagnostics_changed.set()
-
-    @classmethod
-    def _decode_diagnostics(
-        cls,
-        diagnostics_raw: object,
-    ) -> list[Diagnostic]:
-        if not isinstance(diagnostics_raw, list):
-            raise LspProtocolMessageError("LSP diagnostics must be a JSON array")
-        items: list[Diagnostic] = []
-        for diagnostic in diagnostics_raw:
-            if not isinstance(diagnostic, dict):
-                raise LspProtocolMessageError(
-                    "LSP diagnostic item must be a JSON object"
-                )
-            rng = diagnostic.get("range")
-            if not cls._valid_range(rng):
-                raise LspProtocolMessageError("LSP diagnostic range is invalid")
-            assert isinstance(rng, dict)
-            start = rng.get("start")
-            assert isinstance(start, dict)
-            line = start.get("line")
-            character = start.get("character")
-            message = diagnostic.get("message")
-            severity = diagnostic.get("severity", SEVERITY_ERROR)
-            code = diagnostic.get("code")
-            if (
-                type(line) is not int
-                or line < 0
-                or type(character) is not int
-                or character < 0
-                or not isinstance(message, str)
-                or type(severity) is not int
-                or severity not in {1, 2, 3, 4}
-                or not (code is None or isinstance(code, str) or type(code) is int)
-            ):
-                raise LspProtocolMessageError(
-                    "LSP diagnostic item contains an invalid field"
-                )
-            items.append(
-                Diagnostic(
-                    line=line + 1,
-                    character=character + 1,
-                    message=message,
-                    severity=severity,
-                    code=str(code) if code is not None else None,
-                )
-            )
-        return items
-
-    @classmethod
-    def _validate_active_result(cls, method: str, result: object) -> None:
-        if method == "textDocument/definition":
-            if result is None:
-                return
-            locations = result if isinstance(result, list) else [result]
-            if not all(cls._valid_location(item) for item in locations):
-                raise LspProtocolMessageError(
-                    "LSP definition result contains an invalid location"
-                )
-        elif method == "textDocument/references":
-            if result is None:
-                return
-            if not isinstance(result, list) or not all(
-                cls._valid_location(item, allow_link=False) for item in result
-            ):
-                raise LspProtocolMessageError(
-                    "LSP references result contains an invalid location"
-                )
-        elif method == "textDocument/documentSymbol":
-            if result is None:
-                return
-            if not isinstance(result, list) or not cls._valid_symbols(result):
-                raise LspProtocolMessageError(
-                    "LSP documentSymbol result contains an invalid symbol"
-                )
-
-    @classmethod
-    def _valid_location(cls, value: object, *, allow_link: bool = True) -> bool:
-        if not isinstance(value, dict):
-            return False
-        if isinstance(value.get("uri"), str) and bool(value["uri"]):
-            return cls._valid_range(value.get("range"))
-        if (
-            allow_link
-            and isinstance(value.get("targetUri"), str)
-            and bool(value["targetUri"])
-        ):
-            return cls._valid_range(value.get("targetRange")) and cls._valid_range(
-                value.get("targetSelectionRange")
-            )
-        return False
-
-    @classmethod
-    def _valid_range(cls, value: object) -> bool:
-        if not isinstance(value, dict):
-            return False
-        return cls._valid_position(value.get("start")) and cls._valid_position(
-            value.get("end")
-        )
-
-    @staticmethod
-    def _valid_position(value: object) -> bool:
-        return (
-            isinstance(value, dict)
-            and type(value.get("line")) is int
-            and value["line"] >= 0
-            and type(value.get("character")) is int
-            and value["character"] >= 0
-        )
-
-    @classmethod
-    def _valid_symbols(cls, values: list[object]) -> bool:
-        for value in values:
-            if not isinstance(value, dict):
-                return False
-            if (
-                not isinstance(value.get("name"), str)
-                or type(value.get("kind")) is not int
-            ):
-                return False
-            location = value.get("location")
-            if location is not None:
-                if not cls._valid_location(location, allow_link=False):
-                    return False
-            elif not (
-                cls._valid_range(value.get("range"))
-                and cls._valid_range(value.get("selectionRange"))
-            ):
-                return False
-            children = value.get("children")
-            if children is not None and (
-                not isinstance(children, list) or not cls._valid_symbols(children)
-            ):
-                return False
-        return True
 
     def _handle_server_request(
         self, request_id: int | str, method: str, params: dict[str, Any]
@@ -1505,8 +950,30 @@ class LspClient:
         self._document_versions.clear()
         self._supports_pull_diagnostics = False
 
-    # === Helpers ===
+    # Keep the original helper signatures for callers of LspClient.
+    @classmethod
+    def _decode_diagnostics(cls, diagnostics_raw: object) -> list[Diagnostic]:
+        return protocol.decode_diagnostics(diagnostics_raw)
+
+    @classmethod
+    def _validate_active_result(cls, method: str, result: object) -> None:
+        protocol.validate_active_result(method, result)
+
+    @classmethod
+    def _valid_location(cls, value: object, *, allow_link: bool = True) -> bool:
+        return protocol.valid_location(value, allow_link=allow_link)
+
+    @classmethod
+    def _valid_range(cls, value: object) -> bool:
+        return protocol.valid_range(value)
+
+    @staticmethod
+    def _valid_position(value: object) -> bool:
+        return protocol.valid_position(value)
+
+    @classmethod
+    def _valid_symbols(cls, values: list[object]) -> bool:
+        return protocol.valid_symbols(values)
 
     def _file_uri(self, file_path: Path) -> str:
-        """Convert a file path to a file:// URI."""
-        return file_path.resolve().as_uri()
+        return protocol.file_uri(file_path)
