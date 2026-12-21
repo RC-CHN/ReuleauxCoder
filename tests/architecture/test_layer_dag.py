@@ -90,26 +90,38 @@ def test_top_level_layer_dependencies_flow_downward(runtime_imports):
     assert not violations, "\n".join(violations)
 
 
-def test_session_persistence_imports_flow_downward_even_for_type_checking():
-    package = "reuleauxcoder.infrastructure.persistence"
-    directory = PACKAGE / "infrastructure" / "persistence"
-    forbidden = {
-        "session_io": {"session_store", "session_directory", "session_inventory"},
-        "session_directory": {"session_store", "session_inventory"},
-        "session_inventory": {"session_store", "session_directory"},
-    }
-    modules = {f"{package}.{path.stem}" for path in directory.glob("*.py")}
+def _assert_downward_imports(package: str, forbidden: dict[str, set[str]]) -> None:
+    directory = ROOT.joinpath(*package.split("."))
     for name, blocked in forbidden.items():
         path = directory / f"{name}.py"
-        visitor = _RuntimeImports(package, modules)
+        targets = {f"{package}.{item}" for item in blocked}
+        visitor = _RuntimeImports(package, targets)
         # Visit import statements directly so TYPE_CHECKING branches count too.
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 visitor.visit(node)
         for line, target in visitor.imports:
-            assert target not in {f"{package}.{item}" for item in blocked}, (
-                f"{path}:{line}: {name} -> {target}"
-            )
+            assert target not in targets, f"{path}:{line}: {name} -> {target}"
+
+
+def test_session_persistence_imports_flow_downward_even_for_type_checking():
+    _assert_downward_imports(
+        "reuleauxcoder.infrastructure.persistence",
+        {
+            "session_io": {"session_store", "session_directory", "session_inventory"},
+            "session_directory": {"session_store", "session_inventory"},
+            "session_inventory": {"session_store", "session_directory"},
+        },
+    )
+
+
+def test_tool_stages_import_downward_even_for_type_checking():
+    # The package also exposes Agent through a lazy import of agent.py.
+    blocked = {"agent", "Agent", "tool_execution"}
+    _assert_downward_imports(
+        "reuleauxcoder.domain.agent",
+        {"tool_approval_stage": blocked, "tool_outcome_validation": blocked},
+    )
 
 
 def test_no_runtime_module_import_cycles(runtime_imports):

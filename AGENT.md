@@ -72,22 +72,23 @@ Omitting `request_mode` preserves the provider default for old configuration. Co
 
 The volatile execution overlay is rebuilt for each request and is never appended to canonical history. In Responses mode it is converted to a trailing `developer` input item after the stable conversation. A model/session-derived `prompt_cache_key` remains stable across rounds; explicit cache mode marks the last stable text or tool-output block as the cache breakpoint, while implicit mode delegates placement to the provider. Encrypted reasoning content is requested and replayed through `provider_data` rather than flattened into visible history.
 
-`domain/agent/tool_execution.py` is the shared tool pipeline:
-
-Result validation, bounded metadata projection and failure aggregation live in
-`domain/agent/tool_outcome_validation.py`; the executor retains ordering,
-approval and effect delivery. Session payload validation lives in
+`domain/agent/tool_execution.py` orchestrates the shared tool pipeline and
+publishes outcomes. `domain/agent/tool_approval_stage.py` negotiates approval,
+refreshes stale previews and rechecks external mutations. Result validation,
+bounded metadata projection and failure aggregation live in
+`domain/agent/tool_outcome_validation.py`. Neither helper imports the executor
+or agent, even for type checking. Session payload validation lives in
 `infrastructure/persistence/session_validation.py`, separate from file I/O and
 writer coordination.
 
-1. resolve the scoped tool;
-2. build a typed execution context;
-3. run authorization guards;
-4. preflight arguments and mode restrictions;
-5. request approval when required;
-6. run argument transforms/observers;
-7. execute through the selected backend/ports;
-8. run outcome transforms/observers;
+1. resolve the scoped tool and check mode restrictions
+2. validate the argument schema and build the typed context with approval subjects
+3. run authorization guards
+4. check the workspace target and preflight the environment unless the call modifies an external file
+5. request approval when required and preflight external mutations after approval
+6. contribute context, notify observers and check cancellation and editor state
+7. execute through the selected backend and ports
+8. run outcome transforms and observers
 9. emit a structured `ToolOutcome` and runtime events.
 
 `domain/runtime/events.py` defines serializable, correlated runtime events. `presentation/reducer.py` reduces transcript cells; `presentation/execution.py` independently reduces Plan, progress, agent activity and Attention into `ExecutionViewState`. `presentation/policy.py` controls human-facing folding and verbosity independently of model-context truncation.
