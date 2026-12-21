@@ -43,6 +43,12 @@ def _is_terminal():
 
 
 def _launch(*, explicit_tui: bool):
+    if sys.argv[1:2] == ["exec"]:
+        from reuleauxcoder.interfaces.exec import main_exec
+        return main_exec(sys.argv[2:])
+    if sys.argv[1:2] == ["review"]:
+        from reuleauxcoder.interfaces.exec import main_review
+        return main_review(sys.argv[2:])
     if sys.argv[1:2] == ["job"]:
         from reuleauxcoder.interfaces.jobs import main as jobs
         return jobs(sys.argv[2:])
