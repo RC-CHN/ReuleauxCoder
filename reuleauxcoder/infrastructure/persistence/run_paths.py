@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,38 @@ from reuleauxcoder.infrastructure.persistence.job_store import (
     lease,
     read_json,
 )
+
+
+def resolve_workspace_lock_root(workspace: Path | str) -> Path:
+    root = Path(workspace).expanduser().resolve()
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "--no-optional-locks",
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+        top = os.fsdecode(result.stdout).rstrip("\r\n")
+        if top and Path(top).is_dir():
+            return Path(top).resolve()
+    except (OSError, subprocess.SubprocessError):
+        pass  # Git is optional, including for non-repository workspaces.
+    return root
+
+
+def workspace_unattended_lock_path(workspace: Path | str) -> Path:
+    directory = resolve_workspace_lock_root(workspace) / ".rcoder"
+    directory.mkdir(exist_ok=True)
+    return directory / "unattended.lock"
 
 
 @dataclass(frozen=True)
@@ -121,7 +154,7 @@ class ExecStore:
         paths.locks_dir.mkdir(mode=0o700, exist_ok=True)
         with lease(paths.locks_dir / "create.lock", wait=True):
             if paths.run_dir.exists():
-                if read_json(paths.spec_file) != spec.to_dict():
+                if self.spec(paths.run_id) != spec:
                     raise ValueError(
                         "Exec ID already belongs to a different specification"
                     )
@@ -221,9 +254,12 @@ class ExecStore:
             raise ValueError("Unknown exec control")
         paths = self.paths(run_id)
         paths.state_file.stat()  # Never create a control lock for an unknown run.
+        # Probe run.lock first. Admission still rechecks finalizing under control.lock.
+        if not is_locked(paths.run_lock):
+            raise ValueError("Exec is not running")
         with lease(paths.control_lock, wait=True):
-            state = self.status(run_id)
-            if not state["alive"] or state["status"] not in _ACTIVE:
+            state = read_json(paths.state_file)
+            if state["status"] not in _ACTIVE:
                 raise ValueError("Exec is not running or is already finalizing")
             attempt_id = state["attempt_id"]
             if paths.control_file.exists():

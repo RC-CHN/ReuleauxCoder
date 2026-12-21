@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+import json
 import logging
 from pathlib import Path
 import threading
@@ -22,6 +23,7 @@ from reuleauxcoder.app.rpc.submissions import SubmissionAdmissions
 from reuleauxcoder.app.rpc.images import ImageUploads
 from reuleauxcoder.app.rpc.attachments import AttachmentUploads
 from reuleauxcoder.app.rpc.editor_documents import EditorDocuments
+from reuleauxcoder.domain.agent.events import AgentEvent, AgentEventType
 from reuleauxcoder.domain.images import ChatInput, display_content, image_parts
 from reuleauxcoder.infrastructure.persistence.images import ImageStore
 from reuleauxcoder.app.runtime.approval import build_runtime_approval_provider
@@ -44,10 +46,21 @@ class _GoalContinuation:
     generation: int
 
 
+_PROGRESS_READS = {
+    "read_file", "view_image", "glob", "grep", "list_file", "history_search",
+    "history_read", "artifact_read", "lsp", "lsp_status", "lsp_diagnostics", "lsp_restart",
+}
 
 
 class RuntimeServer:
-    def __init__(self, commands: CommandService, peer: RpcPeer, *, host_mode=False):
+    def __init__(
+        self,
+        commands: CommandService,
+        peer: RpcPeer,
+        *,
+        host_mode=False,
+        max_no_progress_turns: int | None = None,
+    ):
         self.commands, self.peer = commands, peer
         self.host_mode = host_mode
         self.configuration_api = False
@@ -89,6 +102,15 @@ class RuntimeServer:
             self.bus, generation_owner_agent_id=self.agent.agent_id
         )
         self.agent.add_event_handler(bridge.on_agent_event)
+        self._max_no_progress_turns = max_no_progress_turns
+        if max_no_progress_turns is not None:
+            self._progress_lock = threading.Lock()
+            self._no_progress_goal_id = None
+            self._consecutive_no_progress_turns = 0
+            self._seen_read_calls: set[tuple[str, str]] = set()
+            self._tool_arguments: dict[str, dict] = {}
+            self._successful_calls: list[tuple[str, dict]] = []
+            self.agent.add_event_handler(self._observe_goal_tool)
         self.bus.subscribe(self._event, replay_history=False)
         self.agent.goal_controller.on_change = self._goal_changed
         self.agent.can_auto_continue_goal = self._can_auto_continue_goal
@@ -561,13 +583,96 @@ class RuntimeServer:
             self._lock.wait()
         return None
 
+    def _observe_goal_tool(self, event: AgentEvent) -> None:
+        if event.agent_id != self.agent.agent_id or not event.tool_name:
+            return
+        # Parallel calls publish arguments at start and outcomes at finish.
+        key = event.correlation_id or event.tool_name
+        with self._progress_lock:
+            if event.event_type is AgentEventType.TOOL_CALL_START:
+                self._tool_arguments[key] = event.tool_args or {}
+            elif event.event_type is AgentEventType.TOOL_CALL_END:
+                args = self._tool_arguments.pop(key, event.tool_args or {})
+                success = (
+                    event.tool_outcome.success
+                    if event.tool_outcome
+                    else event.tool_success
+                )
+                if success:
+                    self._successful_calls.append((event.tool_name, args))
+
+    def _chat(self, *args, **kwargs):
+        limit = self._max_no_progress_turns
+        if limit is None:
+            return self.agent.chat(*args, **kwargs)
+        with self._progress_lock:
+            self._tool_arguments.clear()
+            self._successful_calls.clear()
+        controller = self.agent.goal_controller
+        goal = controller.state
+        if goal is None or goal.status != "active":
+            return self.agent.chat(*args, **kwargs)
+        if goal.id != self._no_progress_goal_id:
+            self._no_progress_goal_id = goal.id
+            self._consecutive_no_progress_turns = 0
+            self._seen_read_calls.clear()
+        plan_before = self.agent.plan_controller.state
+        response = self.agent.chat(*args, **kwargs)
+        current = controller.state
+        if (
+            current is None
+            or current.id != goal.id
+            or current.status != "active"
+            or self.agent.stop_requested()
+            or self._closing
+        ):
+            return response
+
+        if self._made_progress(plan_before):
+            self._consecutive_no_progress_turns = 0
+        else:
+            self._consecutive_no_progress_turns += 1
+            if self._consecutive_no_progress_turns >= limit:
+                controller.stop("blocked")
+                self.bus.warning(
+                    f"Goal blocked after {limit} consecutive turns with no progress."
+                )
+        return response
+
+    def _made_progress(self, plan_before) -> bool:
+        # Record every new read even if a different call already made progress.
+        with self._progress_lock:
+            calls = list(self._successful_calls)
+        progress = False
+        for name, arguments in calls:
+            if name in {"write_file", "edit_file", "apply_patch", "shell"}:
+                progress = True
+            elif name == "shell_session" and arguments.get("action") in {
+                "write", "interrupt", "terminate",
+            }:
+                progress = True
+            elif name in _PROGRESS_READS:
+                key = (
+                    name,
+                    json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str),
+                )
+                if key not in self._seen_read_calls:
+                    self._seen_read_calls.add(key)
+                    progress = True
+            elif name == "update_plan":
+                # Identical replacements still receive a new revision and event ID.
+                plan = self.agent.plan_controller.state
+                if (plan.items, plan.explanation) != (plan_before.items, plan_before.explanation):
+                    progress = True
+        return progress
+
     def _run(self, value, concurrent):
         try:
             while value is not None:
                 try:
                     continuation = isinstance(value, _GoalContinuation)
                     if continuation:
-                        response = self.agent.chat(
+                        response = self._chat(
                             "", goal_continuation=True, clear_stop=False,
                             turn_admission=self._admit_goal_turn(value),
                         )
@@ -584,7 +689,7 @@ class RuntimeServer:
                             # An accepted, queued image survives a later model switch.
                             # The request projection decides whether its bytes are sent.
                             self._validate_chat_images(value, check_model=False)
-                        response = self.agent.chat(
+                        response = self._chat(
                             self.commands.prepare_chat_input(value), clear_stop=False
                         )
                         result = CommandResult(

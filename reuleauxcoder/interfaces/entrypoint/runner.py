@@ -28,6 +28,7 @@ from reuleauxcoder.app.runtime.session_state import (
 from reuleauxcoder.app.runtime.extension_bridge import LegacyHookLifecycleParticipant
 from reuleauxcoder.domain.agent.agent import Agent
 from reuleauxcoder.domain.config.models import Config
+from reuleauxcoder.domain.process import ProcessShutdownReport
 from reuleauxcoder.domain.process_manager import (
     ProcessEvent,
     ProcessEventKind,
@@ -96,6 +97,7 @@ class AppRunner:
         self._lsp_manager: LspManager | None = None
         self._git_monitor: GitMonitor | None = None
         self._process_manager: ProcessManager | None = None
+        self._last_process_shutdown_report: ProcessShutdownReport | None = None
         self._agent: Agent | None = None
         self._ui_bus: UIEventBus | None = None
         self._remote_chat_cleanup: Callable[[], None] | None = None
@@ -677,6 +679,11 @@ class AppRunner:
             process_stopped, process_report = settle(
                 "stop_processes", process_manager.shutdown
             )
+            self._last_process_shutdown_report = process_report
+            if process_stopped and process_report is not None and (
+                process_report.unknown > 0 or process_report.reap_timeouts > 0
+            ):
+                retain_failure("stop_processes", "ProcessShutdownIncomplete")
             if process_stopped and process_report is not None and any(
                 (
                     process_report.total,
@@ -790,7 +797,9 @@ class AppRunner:
                             "detach_lsp_tool",
                             lambda bind=bind: bind(None),
                         )
-            settle("stop_lsp", lsp_manager.shutdown_all)
+            lsp_stopped, lsp_ok = settle("stop_lsp", lsp_manager.shutdown_all)
+            if lsp_stopped and lsp_ok is False:
+                retain_failure("stop_lsp", "LspShutdownIncomplete")
             if agent is not None:
                 def detach_lsp_manager() -> None:
                     agent.lsp_manager = None

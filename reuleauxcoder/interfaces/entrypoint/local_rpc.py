@@ -10,7 +10,7 @@ from reuleauxcoder.infrastructure.rpc.peer import RpcPeer
 from reuleauxcoder.infrastructure.rpc.transport import MemoryTransport
 
 
-def create_server(ctx, peer, profile):
+def create_server(ctx, peer, profile, *, max_no_progress_turns: int | None = None):
     commands = CommandService(
         ctx.agent,
         ctx.config,
@@ -26,6 +26,7 @@ def create_server(ctx, peer, profile):
         commands,
         peer,
         host_mode=ctx.config.remote_exec.enabled and ctx.config.remote_exec.host_mode,
+        max_no_progress_turns=max_no_progress_turns,
     )
     configuration = getattr(ctx, "configuration_service", None)
     if configuration is not None:
@@ -53,14 +54,23 @@ class LocalConnection:
 
 
 def connect_local(
-    ctx, profile, ui_bus, interactor, *, foreground_interactions=False, activate=True
+    ctx,
+    profile,
+    ui_bus,
+    interactor,
+    *,
+    foreground_interactions=False,
+    activate=True,
+    max_no_progress_turns: int | None = None,
 ):
     left, right = MemoryTransport.pair()
     frontend, backend = RpcPeer(left), RpcPeer(right)
     client = RuntimeClient(
         frontend, ui_bus, interactor, foreground_interactions=foreground_interactions
     )
-    server = create_server(ctx, backend, profile)
+    server = create_server(
+        ctx, backend, profile, max_no_progress_turns=max_no_progress_turns
+    )
     backend.start()
     frontend.start()
     try:

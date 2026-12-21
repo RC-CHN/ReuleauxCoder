@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import signal
-import subprocess
 import threading
 import time
 import traceback
@@ -17,7 +15,7 @@ from reuleauxcoder.app.commands.capabilities import UICapability, UIProfile
 from reuleauxcoder.app.rpc.codec import encode
 from reuleauxcoder.app.ui_events import UIEventBus
 from reuleauxcoder.domain.images import ChatInput
-from reuleauxcoder.domain.jobs import EXIT_CODES, JobSpec
+from reuleauxcoder.domain.jobs import EXIT_CODES
 from reuleauxcoder.infrastructure.persistence.job_store import (
     JobJournal,
     JobStore,
@@ -25,6 +23,10 @@ from reuleauxcoder.infrastructure.persistence.job_store import (
     lease,
     read_json,
 )
+from reuleauxcoder.infrastructure.persistence.run_paths import (
+    workspace_unattended_lock_path,
+)
+from reuleauxcoder.infrastructure.verification import verify_outputs
 from reuleauxcoder.interfaces.entrypoint.dependencies import AppDependencies, AppOptions
 from reuleauxcoder.interfaces.entrypoint.rpc import connect_local
 from reuleauxcoder.interfaces.entrypoint.runner import AppRunner
@@ -40,89 +42,6 @@ def _has_prompt(agent, prompt):
     )
 
 
-def _verify(spec: JobSpec, journal: JobJournal, stopped):
-    artifacts, checks = [], []
-    workspace = Path(spec.workspace)
-    for index, check in enumerate(spec.checks):
-        log = (
-            journal.path
-            / "attempts"
-            / f"{journal.state['attempt_id']}-check-{index}.log"
-        )
-        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as output:
-            process = subprocess.Popen(
-                check.argv,
-                cwd=workspace,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=os.name != "nt",
-            )
-            deadline = time.monotonic() + check.timeout_seconds
-            timed_out = False
-            try:
-                while process.poll() is None:
-                    if stopped() or time.monotonic() >= deadline:
-                        timed_out = True
-                        break
-                    time.sleep(0.1)
-            finally:
-                if process.poll() is None:
-                    if os.name != "nt":
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass  # The process exited between poll and signal.
-                    else:
-                        killed = subprocess.run(
-                            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                            capture_output=True,
-                            check=False,
-                            timeout=10,
-                        )
-                        if killed.returncode != 0 and process.poll() is None:
-                            raise OSError(
-                                "Could not stop the verification process tree"
-                            )
-                    process.wait()
-            checks.append(
-                {
-                    "argv": check.argv,
-                    "exit_code": process.returncode,
-                    "timed_out": timed_out,
-                    "log": str(log),
-                }
-            )
-        if stopped():
-            break
-    for name in spec.artifacts:
-        path = (workspace / name).resolve()
-        if not path.is_relative_to(workspace) or not path.is_file():
-            artifacts.append(
-                {"path": name, "error": "Required workspace file is missing"}
-            )
-            continue
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        artifacts.append(
-            {"path": name, "size": path.stat().st_size, "sha256": digest.hexdigest()}
-        )
-    passed = all("error" not in item for item in artifacts) and all(
-        item["exit_code"] == 0 and not item["timed_out"] for item in checks
-    )
-    return {
-        "passed": passed,
-        "artifacts": artifacts,
-        "checks": checks,
-        "basis": "declared_checks"
-        if spec.checks or spec.artifacts
-        else "agent_reported",
-    }
-
-
 def run_job(
     store: JobStore,
     job_id: str,
@@ -136,9 +55,7 @@ def run_job(
     """A job owns its session directory and exactly one workspace lease."""
     path = store.path(job_id)
     spec = store.spec(job_id)
-    workspace_control = Path(spec.workspace) / ".rcoder"
-    workspace_control.mkdir(exist_ok=True)
-    with lease(path / "run.lock"), lease(workspace_control / "unattended.lock"):
+    with lease(path / "run.lock"), lease(workspace_unattended_lock_path(spec.workspace)):
         journal = JobJournal(store, job_id)
         if journal.state["status"] in {"completed", "cancelled"}:
             return EXIT_CODES[journal.state["status"]]
@@ -321,7 +238,7 @@ def run_job(
             )
             if status == "complete":
                 journal.update(status="verifying")
-                verification = _verify(spec, journal, should_stop)
+                verification = verify_outputs(spec, journal, should_stop)
                 status = stop_reason or (
                     "paused"
                     if stopped.is_set()
