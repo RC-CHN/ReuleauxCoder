@@ -54,7 +54,7 @@ Layer rules:
 
 ## Agent and runtime
 
-`domain/agent/agent.py` owns conversation state, session generation, active mode, stop state, lifecycle coordination, hook scope, and subagent result injection.
+`domain/agent/agent.py` owns conversation state and locks, session persistence, events and runtime issues, modes and tools, hook scope, and turn coordination. `steering.py` handles steering admission, recovery, delivery and interrupt promotion. `subagent_injection.py` formats and buffers child results and delivers them alongside mailbox messages at safe tool boundaries. Neither helper imports the agent, loop, tool executor or the other helper, even under `TYPE_CHECKING`.
 
 `domain/agent/loop.py` owns the LLM/tool round loop, context compression checks, token accounting, tool-call adjacency, and max-round handling. `request_projection.py` owns runtime-tail context, prompt/schema caches and provider replay projections through `RequestProjectionHost`; `RequestProjectionState` holds session-scoped replay state.
 

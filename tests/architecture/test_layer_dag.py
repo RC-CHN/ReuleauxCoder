@@ -124,6 +124,17 @@ def test_tool_stages_import_downward_even_for_type_checking():
     )
 
 
+def test_agent_input_modules_import_downward_even_for_type_checking():
+    blocked = {"agent", "Agent", "loop", "tool_execution"}
+    _assert_downward_imports(
+        "reuleauxcoder.domain.agent",
+        {
+            "steering": blocked | {"subagent_injection"},
+            "subagent_injection": blocked | {"steering"},
+        },
+    )
+
+
 def test_subagent_modules_import_downward_even_for_type_checking():
     _assert_downward_imports(
         "reuleauxcoder.extensions.subagent",
