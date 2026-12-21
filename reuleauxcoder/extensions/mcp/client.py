@@ -13,10 +13,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from reuleauxcoder.app.ui_events import UIEventBus
     from reuleauxcoder.domain.cancellation import CancellationSignal
 
-from reuleauxcoder import __version__
+from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 from reuleauxcoder.extensions.mcp.models import (
     MCPRequestHandle,
     MCPRequestState,
@@ -24,6 +23,7 @@ from reuleauxcoder.extensions.mcp.models import (
     MCPToolInfo,
 )
 from reuleauxcoder.infrastructure.platform import get_platform_info
+from reuleauxcoder.infrastructure.version import __version__
 
 
 class MCPRequestError(RuntimeError):
@@ -105,7 +105,7 @@ class MCPClient:
     def __init__(
         self,
         config,
-        ui_bus: "UIEventBus | None" = None,
+        ui_bus: UIEventBusPort | None = None,
         *,
         on_transport_closed: Callable[[MCPClient, str], None] | None = None,
         on_tools_changed: Callable[
@@ -144,8 +144,6 @@ class MCPClient:
         """Emit a UI event if bus is available."""
         if not self._ui_bus:
             return
-        from reuleauxcoder.app.ui_events import UIEventKind
-
         method = getattr(self._ui_bus, level, None)
         if method:
             method(f"[MCP] {message}", kind=UIEventKind.MCP)

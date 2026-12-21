@@ -7,8 +7,8 @@ from reuleauxcoder.app.commands.view_models import (
     EffectiveConfigRowViewModel,
     EffectiveConfigViewModel,
 )
+from reuleauxcoder.domain.config.lsp import LspConfig
 from reuleauxcoder.domain.config.web import display_web_proxy
-from reuleauxcoder.extensions.lsp.config import LspConfig
 
 
 def build_effective_config_view(config, agent=None) -> EffectiveConfigViewModel:

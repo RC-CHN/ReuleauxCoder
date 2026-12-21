@@ -3,6 +3,9 @@
 from pathlib import Path
 
 
+WORKSPACE_CONFIG_PATH = Path(".rcoder") / "config.yaml"
+
+
 def get_sessions_dir() -> Path:
     """Get the default sessions directory.
 

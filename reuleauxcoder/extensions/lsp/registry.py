@@ -1,30 +1,14 @@
-"""Language detection, server command mapping, and workspace root markers.
-
-Pure-data module — no external dependencies beyond stdlib.
-"""
+"""Language detection, server command mapping, and workspace root markers."""
 
 from __future__ import annotations
 
-from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 from dataclasses import dataclass
 import json
 import shutil
 
-
-class LanguageId(Enum):
-    """Canonical language identifiers used throughout the LSP module."""
-
-    PYTHON = auto()
-    RUST = auto()
-    GO = auto()
-    TYPESCRIPT = auto()
-    JAVASCRIPT = auto()
-    C = auto()
-    CPP = auto()
-    BASH = auto()
-    YAML = auto()
+from reuleauxcoder.domain.config.lsp import LanguageId as LanguageId
 
 
 # === Extension → Language mapping ===

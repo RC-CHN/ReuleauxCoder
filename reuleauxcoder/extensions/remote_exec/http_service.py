@@ -48,7 +48,7 @@ from reuleauxcoder.extensions.remote_exec.protocol import (
     RelayEnvelope,
 )
 from reuleauxcoder.extensions.remote_exec.server import RelayServer
-from reuleauxcoder.app.ui_events import UIEventBus, UIEventKind
+from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 
 
 @dataclass
@@ -347,7 +347,7 @@ class RemoteRelayHTTPService:
         relay_server: RelayServer,
         bind: str,
         *,
-        ui_bus: UIEventBus | None = None,
+        ui_bus: UIEventBusPort | None = None,
         artifact_provider: callable | None = None,
         chat_handler: Callable[[str, str], ChatResponse] | None = None,
         stream_chat_handler: Callable[[str, str, _RemoteChatSession], None]

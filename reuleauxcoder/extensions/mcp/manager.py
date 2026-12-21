@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Iterable
 
 if TYPE_CHECKING:
     from reuleauxcoder.domain.config.models import MCPServerConfig
-    from reuleauxcoder.app.ui_events import UIEventBus
 
+from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 from reuleauxcoder.extensions.mcp.adapter import MCPTool
 from reuleauxcoder.extensions.mcp.client import MCPClient
 from reuleauxcoder.extensions.mcp.models import (
@@ -41,7 +41,7 @@ class MCPManager:
     _CONNECT_TIMEOUT_SECONDS = 30.0
     _LOOP_WAKEUP_FALLBACK_SECONDS = 0.01
 
-    def __init__(self, ui_bus: "UIEventBus | None" = None):
+    def __init__(self, ui_bus: UIEventBusPort | None = None):
         self._ui_bus = ui_bus
         self._clients: dict[str, MCPClient] = {}
         self._tools: list[MCPTool] = []
@@ -263,8 +263,6 @@ class MCPManager:
     def _emit(self, level: str, message: str) -> None:
         if self._ui_bus is None:
             return
-        from reuleauxcoder.app.ui_events import UIEventKind
-
         emit = getattr(self._ui_bus, level, None)
         if callable(emit):
             emit(message, kind=UIEventKind.MCP)

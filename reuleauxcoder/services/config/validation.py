@@ -8,11 +8,11 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from reuleauxcoder.domain.config.lsp import LspConfig
 from reuleauxcoder.domain.config.management import ConfigIssue
 from reuleauxcoder.domain.config.models import Config
-from reuleauxcoder.extensions.lsp.config import LspConfig
 from reuleauxcoder.services.config.definition import config_schema, shape_issues
-from reuleauxcoder.services.config.loader import ConfigLoader
+from reuleauxcoder.services.config.parser import ConfigParser
 from reuleauxcoder.infrastructure.persistence.config_files import MAX_CONFIG_BYTES
 
 
@@ -106,10 +106,10 @@ def resolve_layers(
         )
     if any(issue.severity == "error" for issue in issues):
         return None, issues
-    loader = ConfigLoader()
+    parser = ConfigParser()
     merged = {}
     for _, data in layers:
-        merged = loader._merge_dicts(merged, data)
+        merged = parser._merge_dicts(merged, data)
     # Reject invalid explicit references before the legacy parser can select a fallback.
     models = merged.get("models", {})
     for key in (("active_main", "active_sub") if "active_main" in models else ("active", "active_sub")):
@@ -135,7 +135,7 @@ def resolve_layers(
             )
         )
     try:
-        config = loader.parse_layers(layers)
+        config = parser.parse_layers(layers)
         for message in config.validate():
             issues.append(ConfigIssue("invalid_config", "", message))
         LspConfig.from_config(config)
@@ -210,7 +210,7 @@ def resolve_layers(
             )
         present = [values for _, values in layers if values]
         if present and all(
-            ConfigLoader._is_example_config(values) for values in present
+            ConfigParser._is_example_config(values) for values in present
         ):
             issues.append(
                 ConfigIssue(

@@ -18,6 +18,7 @@ from reuleauxcoder.domain.hooks.types import (
     RunnerStartupContext,
 )
 from reuleauxcoder.domain.llm.context_messages import synthetic_user_message
+from reuleauxcoder.domain.runtime.notification_kind import UIEventKind
 
 
 # Candidate filenames to search for project context.
@@ -421,8 +422,6 @@ class ProjectContextStartupNotifier(ObserverHook[RunnerStartupContext]):
             found.append(filename)
         if found and (ui_bus := (context.metadata or {}).get("ui_bus")):
             try:
-                from reuleauxcoder.app.ui_events import UIEventKind
-
                 names = ", ".join(found)
                 ui_bus.info(
                     f"Found project context: {names}",

@@ -38,7 +38,7 @@ from reuleauxcoder.domain.llm.errors import (
 from reuleauxcoder.domain.llm.models import ToolCall, LLMResponse
 from reuleauxcoder.domain.runtime.performance import RuntimePerformanceMonitor
 from reuleauxcoder.infrastructure.fs.paths import get_diagnostics_dir
-from reuleauxcoder.app.ui_events import UIEventBus, UIEventKind
+from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort, UIEventKind
 from reuleauxcoder.services.llm.diagnostics import (
     persist_llm_error_diagnostic,
     snapshot_messages,
@@ -415,7 +415,7 @@ class LLM:
         reasoning_effort_values: dict[str, object] | None = None,
         reasoning_effort_param: str = "reasoning_effort",
         debug_trace: bool = False,
-        ui_bus: UIEventBus | None = None,
+        ui_bus: UIEventBusPort | None = None,
         support_modal: tuple[str, ...] = ("text",),
     ):
         self.model = model

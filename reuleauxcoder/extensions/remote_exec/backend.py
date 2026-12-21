@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from reuleauxcoder.app.ui_events import UIEventBus
+from reuleauxcoder.domain.runtime.notification_kind import UIEventBusPort
 from reuleauxcoder.domain.agent.tool_outcome import (
     ToolErrorKind,
     ToolOutcome,
@@ -84,7 +84,7 @@ class RemoteRelayToolBackend(ToolBackend):
         self,
         relay_server: RelayServer,
         context: ExecutionContext | None = None,
-        ui_bus: UIEventBus | None = None,
+        ui_bus: UIEventBusPort | None = None,
     ):
         super().__init__(context or ExecutionContext(execution_target="remote"))
         self.relay_server = relay_server

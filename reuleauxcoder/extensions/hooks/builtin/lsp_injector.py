@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from reuleauxcoder.domain.config.models import Config
     from reuleauxcoder.extensions.lsp.manager import LspManager
 
-from reuleauxcoder.app.ui_events import UIEventKind
+from reuleauxcoder.domain.runtime.notification_kind import UIEventKind
 from reuleauxcoder.domain.hooks.base import TransformHook
 from reuleauxcoder.domain.hooks.runtime_overlay import (
     has_runtime_overlay_tail,

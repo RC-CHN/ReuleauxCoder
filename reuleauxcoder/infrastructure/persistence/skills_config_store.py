@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from reuleauxcoder.infrastructure.fs.paths import WORKSPACE_CONFIG_PATH
 from reuleauxcoder.infrastructure.yaml.loader import load_yaml_config, save_yaml_config
-from reuleauxcoder.services.config.loader import ConfigLoader
 
 
 class SkillsConfigStore:
     """Persist skills runtime config into workspace config.yaml."""
 
     def __init__(self, path: Path | None = None):
-        self._path = path or ConfigLoader.WORKSPACE_CONFIG_PATH
+        self._path = path or WORKSPACE_CONFIG_PATH
 
     @property
     def path(self) -> Path:

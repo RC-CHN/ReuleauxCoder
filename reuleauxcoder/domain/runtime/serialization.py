@@ -18,7 +18,7 @@ from reuleauxcoder.domain.agent.tool_outcome import (
     ToolRetentionStrategy,
     ToolTruncation,
 )
-from reuleauxcoder.domain.runtime import events
+import reuleauxcoder.domain.runtime.events as events
 from reuleauxcoder.domain.runtime.events import RuntimeEvent, RuntimePayload
 
 

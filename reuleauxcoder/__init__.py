@@ -3,12 +3,7 @@
 Reinventing the wheel, but only for those who prefer it non-circular.
 """
 
-from importlib.metadata import PackageNotFoundError, version
-
-try:
-    __version__ = version("reuleauxcoder")
-except PackageNotFoundError:
-    __version__ = "0.0.0"
+from reuleauxcoder.infrastructure.version import __version__
 
 __all__ = ["Agent", "LLM", "Config", "build_tools", "__version__"]
 

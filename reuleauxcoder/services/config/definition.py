@@ -10,6 +10,7 @@ import types
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
+from reuleauxcoder.domain.config.lsp import LanguageId, LspConfig, LspServerOverride
 from reuleauxcoder.domain.config.management import ConfigIssue
 from reuleauxcoder.domain.config.models import (
     ApprovalConfig,
@@ -23,7 +24,6 @@ from reuleauxcoder.domain.config.models import (
     UIConfig,
 )
 from reuleauxcoder.domain.images import ImageConfig
-from reuleauxcoder.extensions.lsp.config import LspConfig, LspServerOverride
 
 
 def object_schema(properties: dict) -> dict:
@@ -204,7 +204,6 @@ def config_schema() -> dict:
             "meta": {"type": "object", "additionalProperties": {}},
         }
     )
-    from reuleauxcoder.extensions.lsp.registry import LanguageId
 
     lsp["properties"]["servers"]["propertyNames"] = {
         "enum": [language.name.lower() for language in LanguageId]
