@@ -1029,9 +1029,14 @@ def build_worktree_env(
     env["RUFF_CACHE_DIR"] = str(env_root / "ruff-cache")
     env["MYPY_CACHE_DIR"] = str(env_root / "mypy-cache")
     cache_path = str(env_root / "pytest-cache")
-    quoted_cache = (
-        f'"{cache_path}"' if os.name == "nt" else shlex.quote(cache_path)
-    )
+    if os.name == "nt":
+        quoted_cache = (
+            f'"{cache_path}"'
+            if any(ch.isspace() for ch in cache_path)
+            else cache_path
+        )
+    else:
+        quoted_cache = shlex.quote(cache_path)
     cache_option = f"-o cache_dir={quoted_cache}"
     existing_addopts = env.get("PYTEST_ADDOPTS", "").strip()
     env["PYTEST_ADDOPTS"] = (

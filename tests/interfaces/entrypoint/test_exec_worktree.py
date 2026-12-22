@@ -628,8 +628,8 @@ def test_clean_env_reaches_shell_checks_and_git_observation(
 def test_lsp_launcher_lookup_uses_supplied_env_path(tmp_path):
     tools = tmp_path / "tools"
     tools.mkdir()
-    node = tools / "node"
-    node.write_text("#!/bin/sh\nexit 0\n")
+    node = tools / ("node.cmd" if os.name == "nt" else "node")
+    node.write_text("@echo off\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
     node.chmod(0o755)
     project = tmp_path / "project"
     package = project / "node_modules" / "typescript"
@@ -641,7 +641,7 @@ def test_lsp_launcher_lookup_uses_supplied_env_path(tmp_path):
         typescript_mode="native",
         env={"PATH": str(tools)},
     )
-    assert launch.command == str(node)
+    assert Path(launch.command).resolve() == node.resolve()
 
     fake = tools / ("fake-lsp.cmd" if os.name == "nt" else "fake-lsp")
     fake.write_text("@echo off\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
@@ -650,7 +650,7 @@ def test_lsp_launcher_lookup_uses_supplied_env_path(tmp_path):
     manager = LspManager(
         config, workspace_cwd=tmp_path, env={"PATH": str(tools)}
     )
-    assert manager._command_lookup(fake.name) == str(fake)
+    assert Path(manager._command_lookup(fake.name)).resolve() == fake.resolve()
 
 
 def test_patch_export_exception_downgrades_completed_status(

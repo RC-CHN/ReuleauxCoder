@@ -39,6 +39,7 @@ from reuleauxcoder.infrastructure.persistence.run_paths import (
     ExecStore,
     workspace_unattended_lock_path,
 )
+from reuleauxcoder.infrastructure.platform import ShellType, get_platform_info
 from reuleauxcoder.interfaces import exec as cli
 from reuleauxcoder.interfaces.entrypoint import exec as entrypoint
 from reuleauxcoder.interfaces.entrypoint.exec import run_exec
@@ -548,10 +549,15 @@ def test_verification_failures(workspace, failure):
     )
     model = script()
     if failure == "protected":
+        remove_cmd = (
+            "del delete.txt"
+            if get_platform_info().get_preferred_shell() is ShellType.CMD
+            else "rm delete.txt"
+        )
         commands = [
             "echo changed > change.txt",
             "echo created > create.txt",
-            "del delete.txt" if os.name == "nt" else "unlink delete.txt",
+            remove_cmd,
         ]
         model = script(
             [
