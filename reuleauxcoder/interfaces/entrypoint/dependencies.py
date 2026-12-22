@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import shutil
@@ -294,3 +295,5 @@ class AppOptions:
     resume_session_id: str | None = None
     auto_resume_latest: bool = True
     server_mode: bool = False
+    workspace_config_path: Path | None = None
+    process_env: Mapping[str, str] | None = None

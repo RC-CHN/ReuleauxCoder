@@ -61,6 +61,7 @@ from reuleauxcoder.interfaces.entrypoint.dependencies import (
     AppDependencies,
     AppOptions,
     _default_create_remote_artifact_provider,
+    _default_load_config,
 )
 from reuleauxcoder.interfaces.entrypoint.remote_relay import (
     bind_remote_chat_handler,
@@ -126,7 +127,18 @@ class AppRunner:
         startup_started = time.monotonic()
         self._report_startup("Loading configuration...")
         with self._performance_monitor.measure("startup", "configuration"):
-            config = self.dependencies.load_config(self.options.config_path)
+            if (
+                self.options.workspace_config_path is not None
+                and self.dependencies.load_config is _default_load_config
+            ):
+                from reuleauxcoder.services.config.loader import ConfigLoader
+
+                config = ConfigLoader.from_path(
+                    self.options.config_path,
+                    workspace_config_path=self.options.workspace_config_path,
+                )
+            else:
+                config = self.dependencies.load_config(self.options.config_path)
         self._report_startup(f"Configuration loaded (model: {config.model}).")
         if self.options.server_mode:
             config.remote_exec.enabled = True
@@ -147,7 +159,9 @@ class AppRunner:
         configuration_service = ConfigurationService(
             ConfigFiles(ConfigPaths(
                 ConfigLoader.GLOBAL_CONFIG_PATH,
-                ConfigLoader.WORKSPACE_CONFIG_PATH,
+                self.options.workspace_config_path
+                if self.options.workspace_config_path is not None
+                else ConfigLoader.WORKSPACE_CONFIG_PATH,
                 self.options.config_path,
             )),
             runtime=lambda: asdict(build_effective_config_view(config, agent)),
@@ -373,6 +387,7 @@ class AppRunner:
             workspace_cwd=Path.cwd(),
             ui_bus=ui_bus,
             runtime_event_sink=ui_bus.emit_runtime,
+            env=self.options.process_env,
         )
         manager.performance_monitor = self._performance_monitor
         configured = manager.configured_languages()
@@ -395,7 +410,9 @@ class AppRunner:
         if self._relay_server is not None:
             self._git_monitor = None
         else:
-            self._git_monitor = GitMonitor(Path.cwd())
+            self._git_monitor = GitMonitor(
+                Path.cwd(), env=self.options.process_env
+            )
         agent.git_monitor = self._git_monitor
         agent.hook_registry.bind_runtime_service("git_monitor", self._git_monitor)
 

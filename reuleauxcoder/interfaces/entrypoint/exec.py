@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import shutil
 import signal
@@ -29,6 +30,18 @@ from reuleauxcoder.domain.jobs import EXIT_CODES
 from reuleauxcoder.domain.llm.models import ToolCall
 from reuleauxcoder.extensions.hooks.builtin.exec_policy import ExecPolicyGuardHook
 from reuleauxcoder.extensions.hooks.builtin.tool_policy import ToolPolicyGuardHook
+from reuleauxcoder.extensions.tools.backend import (
+    ExecutionContext,
+    LocalToolBackend,
+)
+from reuleauxcoder.extensions.worktree import (
+    build_worktree_env,
+    create_worktree,
+    export_worktree_patch,
+    resolve_repo_topology,
+    resolve_safe_execution_cwd,
+    verify_worktree_identity,
+)
 from reuleauxcoder.infrastructure.persistence.job_store import (
     LeaseBusy,
     atomic_json,
@@ -43,23 +56,47 @@ from reuleauxcoder.infrastructure.persistence.run_paths import (
     workspace_unattended_lock_path,
 )
 from reuleauxcoder.infrastructure.verification import protected_snapshot, verify_outputs
-from reuleauxcoder.interfaces.entrypoint.dependencies import AppDependencies, AppOptions
+from reuleauxcoder.interfaces.entrypoint.dependencies import (
+    AppDependencies,
+    AppOptions,
+    _default_create_tool_backend,
+    _default_load_config,
+)
 from reuleauxcoder.interfaces.entrypoint.local_rpc import connect_local
 from reuleauxcoder.interfaces.entrypoint.runner import AppRunner
 from reuleauxcoder.interfaces.exec_interactor import ExecInteractor
 from reuleauxcoder.services.llm.client import LLM
 from reuleauxcoder.services.llm.factory import llm_runtime_kwargs
+from reuleauxcoder.services.config.loader import ConfigLoader
 
 
 def _dependencies(
-    spec: ExecSpec, paths: RunPaths, base: AppDependencies | None
+    spec: ExecSpec,
+    paths: RunPaths,
+    base: AppDependencies | None,
+    *,
+    execution_workspace: Path | None = None,
+    isolated_env: Mapping[str, str] | None = None,
+    workspace_config_path: Path | None = None,
 ) -> AppDependencies:
     providers = base or AppDependencies()
     policy = get_execution_policy(spec.policy)
+    if (
+        workspace_config_path is not None
+        and (base is None or providers.load_config is _default_load_config)
+    ):
+
+        def base_load_config(path):
+            return ConfigLoader.from_path(
+                path, workspace_config_path=workspace_config_path
+            )
+
+    else:
+        base_load_config = providers.load_config
 
     def load_config(path):
         nonlocal policy
-        config = replace(providers.load_config(path))
+        config = replace(base_load_config(path))
         if config.remote_exec.enabled and config.remote_exec.host_mode:
             raise ValueError("Exec requires a local workspace runtime")
         if spec.model is not None:
@@ -117,8 +154,27 @@ def _dependencies(
             if tool.name in policy.allowed_tools
         ]
 
+    def create_tool_backend(config, ui_bus):
+        if (
+            providers.create_tool_backend is _default_create_tool_backend
+            and (execution_workspace is not None or isolated_env is not None)
+        ):
+            workspace = execution_workspace or Path(spec.workspace)
+            return LocalToolBackend(
+                ExecutionContext(
+                    workspace_root=str(workspace),
+                    cwd=str(workspace),
+                    env=isolated_env,
+                )
+            )
+        return providers.create_tool_backend(config, ui_bus)
+
     return replace(
-        providers, load_config=load_config, create_llm=create_llm, load_tools=load_tools
+        providers,
+        load_config=load_config,
+        create_llm=create_llm,
+        load_tools=load_tools,
+        create_tool_backend=create_tool_backend,
     )
 
 
@@ -147,9 +203,14 @@ def _validate_goal_tools(agent) -> None:
 
 
 def _verify_exec(
-    spec: ExecSpec, journal: ExecJournal, stopped, baseline: dict[str, str]
+    spec: ExecSpec,
+    journal: ExecJournal,
+    stopped,
+    baseline: dict[str, str],
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
-    verification = verify_outputs(spec, journal, stopped)
+    verification = verify_outputs(spec, journal, stopped, env=env)
     current = protected_snapshot(spec)
     violations = [
         {
@@ -182,13 +243,14 @@ def _attempt(
     verification = cleanup_error = None
     baseline = {}
     policy = get_execution_policy(spec.policy)
-    runner = AppRunner(
-        AppOptions(
-            config_path=Path(spec.config) if spec.config else None,
-            auto_resume_latest=False,
-        ),
-        dependencies=_dependencies(spec, paths, dependencies),
-        startup_progress=lambda text: journal.event("startup", {"message": text}),
+    runner = None
+    worktree_record = None
+    isolated_env = None
+    execution_spec = spec
+    workspace_config_path = (
+        Path(spec.workspace) / ".rcoder" / "config.yaml"
+        if spec.worktree
+        else None
     )
 
     def check_stop():
@@ -217,6 +279,43 @@ def _attempt(
         result = value
 
     try:
+        if spec.worktree:
+            topology = resolve_repo_topology(Path(spec.workspace))
+            worktree_record = create_worktree(
+                paths,
+                topology,
+                base_ref=spec.worktree_base or "HEAD",
+                base_sha=spec.worktree_base_sha,
+            )
+            execution_cwd = resolve_safe_execution_cwd(
+                Path(worktree_record.path), worktree_record.relative_subdir
+            )
+            execution_spec = replace(spec, workspace=str(execution_cwd))
+            isolated_env = build_worktree_env(
+                Path(worktree_record.source_repo_root), paths.run_dir
+            )
+            os.chdir(execution_cwd)
+        runner = AppRunner(
+            AppOptions(
+                config_path=Path(spec.config) if spec.config else None,
+                auto_resume_latest=False,
+                workspace_config_path=workspace_config_path,
+                process_env=isolated_env,
+            ),
+            dependencies=_dependencies(
+                spec,
+                paths,
+                dependencies,
+                execution_workspace=(
+                    Path(execution_spec.workspace) if spec.worktree else None
+                ),
+                isolated_env=isolated_env,
+                workspace_config_path=workspace_config_path,
+            ),
+            startup_progress=lambda text: journal.event(
+                "startup", {"message": text}
+            ),
+        )
         ctx = runner.initialize()
         agent = ctx.agent
         policy = get_execution_policy(
@@ -230,14 +329,14 @@ def _attempt(
             HookPoint.BEFORE_TOOL_EXECUTE,
             ExecPolicyGuardHook(
                 policy,
-                workspace_root=Path(spec.workspace),
+                workspace_root=Path(execution_spec.workspace),
                 protect_globs=spec.protect,
                 no_commit=spec.no_commit,
             ),
         )
         if policy.uses_goal:
             _validate_goal_tools(agent)
-            baseline = protected_snapshot(spec)
+            baseline = protected_snapshot(execution_spec)
         agent.persist_runtime_snapshot()
         journal.update(session_id=agent.current_session_id, model=agent.llm.model)
         interactor = ExecInteractor(journal)
@@ -273,16 +372,22 @@ def _attempt(
     finally:
         try:
             with ExitStack() as cleanup:
-                cleanup.callback(runner.cleanup)
+                if runner is not None:
+                    cleanup.callback(runner.cleanup)
                 if connection is not None:
                     cleanup.callback(connection.close)
                 # Close control admission before releasing runtime resources.
                 with lease(paths.control_lock, wait=True):
                     check_stop()
                     journal.update(status="finalizing")
-            report = runner._last_process_shutdown_report
-            if runner._last_cleanup_failures or (
-                report and (report.unknown or report.reap_timeouts)
+            report = (
+                runner._last_process_shutdown_report
+                if runner is not None
+                else None
+            )
+            if runner is not None and (
+                runner._last_cleanup_failures
+                or (report and (report.unknown or report.reap_timeouts))
             ):
                 raise RuntimeError(
                     f"Cleanup failed: {runner._last_cleanup_failures}, {report}"
@@ -293,7 +398,9 @@ def _attempt(
             if error is None:
                 error = cleanup_error
 
-    report = runner._last_process_shutdown_report
+    report = (
+        runner._last_process_shutdown_report if runner is not None else None
+    )
     outcome = getattr(result, "turn_outcome", None)
     final_goal = agent.goal_controller.state if agent else None
     if cleanup_error:
@@ -317,7 +424,13 @@ def _attempt(
                 )
             if final_goal.status != "complete":
                 raise ValueError("Exec stopped without a terminal goal")
-            verification = _verify_exec(spec, journal, check_stop, baseline)
+            verification = _verify_exec(
+                execution_spec,
+                journal,
+                check_stop,
+                baseline,
+                env=isolated_env,
+            )
             status = "completed" if verification["passed"] else "verification_failed"
         except Exception as exc:
             status = "failed"
@@ -329,6 +442,93 @@ def _attempt(
             "max_rounds": "blocked",
             "cancelled": "cancelled",
         }.get(outcome, "failed")
+    worktree_info = None
+    if worktree_record is not None and cleanup_error is not None:
+        worktree_info = {
+            "path": worktree_record.path,
+            "relative_subdir": worktree_record.relative_subdir,
+            "source_repo_root": worktree_record.source_repo_root,
+            "base_ref": worktree_record.base_ref,
+            "base_sha": worktree_record.base_sha,
+            "head_sha": None,
+            "changed_files": [],
+            "diff_stat": "",
+            "patch_status": "skipped_cleanup_failed",
+            "patch_path": None,
+            "patch_sha256": None,
+            "exported_tree_oid": None,
+            "patch_warning": "Skipped patch export because process/LSP shutdown did not confirm completion.",
+            "patch_error": cleanup_error["message"],
+        }
+    elif worktree_record is not None:
+        try:
+            inspection = verify_worktree_identity(
+                worktree_record,
+                expected_run_id=worktree_record.run_id,
+                expected_store_root=paths.store_root,
+                expected_source_repo_root=Path(
+                    worktree_record.source_repo_root
+                ),
+                expected_base_sha=worktree_record.base_sha,
+            )
+            patch = export_worktree_patch(
+                worktree_record, patch_path=paths.patch_file
+            )
+            worktree_info = {
+                "path": worktree_record.path,
+                "relative_subdir": worktree_record.relative_subdir,
+                "source_repo_root": worktree_record.source_repo_root,
+                "base_ref": worktree_record.base_ref,
+                "base_sha": worktree_record.base_sha,
+                "head_sha": inspection.head_sha,
+                "changed_files": patch["changed_files"],
+                "diff_stat": patch["diff_stat"],
+                "patch_status": patch["patch_status"],
+                "patch_path": patch["patch_path"],
+                "patch_sha256": patch["patch_sha256"],
+                "exported_tree_oid": patch["exported_tree_oid"],
+                "patch_warning": patch["patch_warning"],
+                "patch_error": patch["patch_error"],
+            }
+        except Exception as exc:
+            worktree_info = {
+                "path": worktree_record.path,
+                "relative_subdir": worktree_record.relative_subdir,
+                "source_repo_root": worktree_record.source_repo_root,
+                "base_ref": worktree_record.base_ref,
+                "base_sha": worktree_record.base_sha,
+                "head_sha": None,
+                "changed_files": [],
+                "diff_stat": "",
+                "patch_status": "check_failed",
+                "patch_path": None,
+                "patch_sha256": None,
+                "exported_tree_oid": None,
+                "patch_warning": None,
+                "patch_error": str(exc),
+            }
+        updated_record = replace(
+            worktree_record,
+            updated_at=time.time(),
+            head_sha=worktree_info["head_sha"],
+            patch_status=worktree_info["patch_status"],
+            patch_path=worktree_info["patch_path"],
+            patch_sha256=worktree_info["patch_sha256"],
+            exported_tree_oid=worktree_info["exported_tree_oid"],
+            changed_files=tuple(worktree_info["changed_files"]),
+            diff_stat=worktree_info["diff_stat"],
+        )
+        atomic_json(paths.worktree_file, updated_record.to_dict())
+        if worktree_info["patch_status"] == "check_failed":
+            patch_error = worktree_info["patch_error"] or (
+                "Worktree patch verification failed"
+            )
+            status = "failed"
+            error = {
+                "type": "WorktreePatchError",
+                "message": patch_error,
+            }
+            journal.event("failure", error)
     with lease(paths.control_lock, wait=True):
         if check_stop() and status != "failed":
             status = stop_reason
@@ -345,9 +545,17 @@ def _attempt(
         "error": error,
         "goal": final_goal.to_dict() if final_goal else None,
         "verification": verification,
+        "worktree": worktree_info,
         "cleanup": {
             "passed": cleanup_error is None,
-            "failures": [list(failure) for failure in runner._last_cleanup_failures],
+            "failures": [
+                list(failure)
+                for failure in (
+                    runner._last_cleanup_failures
+                    if runner is not None
+                    else ()
+                )
+            ],
             "processes": asdict(report) if report else None,
         },
         "usage": {
@@ -376,7 +584,10 @@ def run_exec(
         journal = ExecJournal(store, run_id)
         if journal.state["status"] != "queued":
             raise ValueError("This exec run has already started")
-        if get_execution_policy(spec.policy).requires_workspace_lease:
+        if (
+            get_execution_policy(spec.policy).requires_workspace_lease
+            and not spec.worktree
+        ):
             lock_path = workspace_unattended_lock_path(spec.workspace)
             try:
                 scope.enter_context(lease(lock_path))

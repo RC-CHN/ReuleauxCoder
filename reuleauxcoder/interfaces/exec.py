@@ -8,20 +8,35 @@ import sys
 import tempfile
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
+from uuid import uuid4
 
 from reuleauxcoder.domain.exec import ExecSpec, get_execution_policy, valid_exec_id
 from reuleauxcoder.domain.jobs import EXIT_CODES, JobCheck
-from reuleauxcoder.infrastructure.persistence.job_store import LeaseBusy, is_locked
+from reuleauxcoder.extensions.worktree import (
+    WorktreeRecord,
+    cleanup_worktree,
+    resolve_repo_topology,
+    resolve_worktree_base_sha,
+)
+from reuleauxcoder.infrastructure.persistence.job_store import (
+    LeaseBusy,
+    is_locked,
+    lease,
+    read_json,
+)
 from reuleauxcoder.infrastructure.persistence.run_paths import (
     ExecJournal,
     ExecStore,
     ensure_store_outside_workspace,
+    resolve_workspace_lock_root,
+    validate_output_path,
+    validate_store_layout,
     workspace_unattended_lock_path,
 )
 from reuleauxcoder.infrastructure.version_control.review_diff import collect_review_diff
 from reuleauxcoder.interfaces.jobs import _print, _text
 
-_COMMANDS = ("status", "list", "logs", "pause", "cancel")
+_COMMANDS = ("status", "list", "logs", "pause", "cancel", "cleanup")
 
 
 def _parser(review, command):
@@ -43,6 +58,10 @@ def _parser(review, command):
         if command == "logs":
             parser.add_argument("--after", type=int, default=0)
             parser.add_argument("--limit", type=int, default=100)
+        if command == "cleanup":
+            parser.add_argument("--remove-worktree", action="store_true")
+            parser.add_argument("--remove-state", action="store_true")
+            parser.add_argument("--force", action="store_true")
         return parser
 
     source = parser.add_mutually_exclusive_group(required=not review)
@@ -77,6 +96,8 @@ def _parser(review, command):
         parser.add_argument("--artifact", action="append", metavar="RELPATH")
         parser.add_argument("--check-argv", action="append", metavar="JSON_ARRAY")
         parser.add_argument("--no-commit", action="store_true")
+        parser.add_argument("--worktree", action="store_true")
+        parser.add_argument("--worktree-base", metavar="REF")
     return parser
 
 
@@ -92,10 +113,55 @@ def _query(command, args):
     return store.control(args.id, command)
 
 
+def _cleanup(args):
+    store = ExecStore(args.store)
+    run_id = valid_exec_id(args.id)
+    paths = store.paths(run_id)
+    paths.spec_file.stat()  # Never create a lock file for an unknown run ID.
+    remove_worktree = args.remove_worktree or not args.remove_state
+    with lease(paths.run_lock):
+        spec = store.spec(run_id)
+        result = {
+            "run_id": run_id,
+            "worktree": None,
+            "state_removed": False,
+        }
+        if spec.worktree and (remove_worktree or args.remove_state):
+            if not paths.worktree_file.is_file():
+                raise ValueError("Worktree record is missing")
+            record = WorktreeRecord.from_dict(read_json(paths.worktree_file))
+            if remove_worktree or record.state != "removed":
+                topology = resolve_repo_topology(Path(spec.workspace))
+                result["worktree"] = cleanup_worktree(
+                    record,
+                    expected_run_id=run_id,
+                    expected_store_root=store.root,
+                    expected_source_repo_root=topology.current_toplevel,
+                    expected_base_sha=spec.worktree_base_sha,
+                    worktree_file=paths.worktree_file,
+                    force=args.force,
+                )
+        if args.remove_state:
+            if paths.patch_file.exists() and not args.force:
+                raise ValueError(
+                    "changes.patch exists; pass --force to remove exec state"
+                )
+            store.remove_state(run_id)
+            result["state_removed"] = True
+        return result
+
+
 def _launch(args, review, store):
     policy = get_execution_policy(args.policy)
-    if args.id is not None:
-        valid_exec_id(args.id)
+    run_id = valid_exec_id(args.id) if args.id is not None else uuid4().hex
+    topology = None
+    base_ref = None
+    base_sha = None
+    if not review and args.worktree:
+        topology = resolve_repo_topology(args.cwd)
+        base_ref, base_sha = resolve_worktree_base_sha(
+            topology, args.worktree_base
+        )
     prompt = _text(args.task_file) if args.task_file is not None else args.prompt
     bundle = None
     if review:
@@ -126,6 +192,9 @@ def _launch(args, review, store):
                 JobCheck(json.loads(value)) for value in args.check_argv or ()
             ),
             no_commit=args.no_commit,
+            worktree=bool(args.worktree),
+            worktree_base=base_ref if args.worktree else args.worktree_base,
+            worktree_base_sha=base_sha,
         )
     spec = ExecSpec(
         prompt=prompt,
@@ -143,18 +212,42 @@ def _launch(args, review, store):
         review_base=bundle.base_ref if bundle else None,
         **options,
     )
-    existing_id = valid_exec_id(args.id) if args.id is not None else None
-    if existing_id is not None and store.paths(existing_id).run_dir.exists():
-        if store.spec(existing_id) != spec:
+    paths = store.paths(run_id)
+    if paths.run_dir.exists():
+        if store.spec(run_id) != spec:
             raise ValueError("Exec ID already belongs to a different specification")
-        state = store.status(existing_id)
+        state = store.status(run_id)
         _print(state)
         return EXIT_CODES.get(state["status"], 1)
-    if policy.requires_workspace_lease and is_locked(
-        workspace_unattended_lock_path(spec.workspace)
+    if args.output is not None:
+        validate_output_path(
+            Path(args.output),
+            store_root=store.root,
+            forbidden_lock_dirs=(
+                paths.locks_dir,
+                Path.home() / ".rcoder" / ".worktree-locks",
+            ),
+            forbidden_files=(
+                resolve_workspace_lock_root(args.cwd)
+                / ".rcoder"
+                / "unattended.lock",
+            ),
+        )
+    if spec.worktree:
+        validate_store_layout(
+            paths,
+            topology.forbidden_store_roots,
+            worktree_target=store.root
+            / ".worktrees"
+            / f"{topology.repo_hash}-{run_id}",
+        )
+    if (
+        policy.requires_workspace_lease
+        and not spec.worktree
+        and is_locked(workspace_unattended_lock_path(spec.workspace))
     ):
         raise LeaseBusy("Another unattended run owns this workspace")
-    run_id, created = store.create(spec, args.id)
+    run_id, created = store.create(spec, run_id)
     if not created:
         state = store.status(run_id)
         _print(state)
@@ -179,6 +272,9 @@ def _main(argv, *, review):
     except SystemExit as exc:
         return exc.code
     try:
+        if command == "cleanup":
+            _print(_cleanup(args))
+            return 0
         if command:
             _print(_query(command, args))
             return 0
