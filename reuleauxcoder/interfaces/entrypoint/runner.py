@@ -662,7 +662,18 @@ class AppRunner:
         def detach_agent_attribute(name: str) -> None:
             if agent is None:
                 return
-            settle(f"detach_{name}", lambda: setattr(agent, name, None))
+
+            def clear() -> None:
+                if name == "process_manager":
+                    agent.process_manager = None
+                elif name == "lsp_manager":
+                    agent.lsp_manager = None
+                elif name == "git_monitor":
+                    agent.git_monitor = None
+                else:
+                    raise ValueError(f"Unsupported agent attribute: {name}")
+
+            settle(f"detach_{name}", clear)
 
         if agent is not None:
             discard_steering = getattr(
