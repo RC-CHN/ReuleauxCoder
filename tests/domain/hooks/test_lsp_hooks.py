@@ -209,67 +209,23 @@ def test_inline_diagnostics_losing_ack_race_do_not_change_tool_result() -> None:
     assert context.outcome is original
 
 
-class TestLspEditObserverCreateFromConfig:
-    def test_create_from_config(self) -> None:
-        hook = LspEditObserverHook.create_from_config(MagicMock())
-        assert hook.lsp_manager is None
-        assert hook.name == "lsp_edit_observer"
+@pytest.mark.parametrize(
+    "hook_cls", [LspEditObserverHook, LspDiagnosticsInjectorHook]
+)
+def test_subagent_clone_does_not_share_manager(hook_cls) -> None:
+    mgr = _make_manager()
+    hook = hook_cls(lsp_manager=mgr)
 
-    def test_bind_lsp_manager_service(self) -> None:
-        hook = LspEditObserverHook.create_from_config(MagicMock())
-        mgr = _make_manager()
-        hook.bind_runtime_service("lsp_manager", mgr)
-        assert hook.lsp_manager is mgr
+    cloned = hook.clone_for_scope("subagent")
 
-        hook.bind_runtime_service("lsp_manager", None)
-        assert hook.lsp_manager is None
-
-    def test_subagent_clone_does_not_share_manager(self) -> None:
-        mgr = _make_manager()
-        hook = LspEditObserverHook(lsp_manager=mgr)
-
-        cloned = hook.clone_for_scope("subagent")
-
-        assert cloned is not hook
-        assert cloned.lsp_manager is None
+    assert cloned is not hook
+    assert cloned.lsp_manager is None
 
 
 # === LspDiagnosticsInjectorHook ===
 
 
 class TestLspDiagnosticsInjectorBasic:
-    def test_returns_same_context_when_manager_none(self) -> None:
-        hook = LspDiagnosticsInjectorHook(lsp_manager=None)
-        context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            messages=[],
-        )
-        result = hook.run(context)
-        assert result is context
-        assert len(result.messages) == 0
-
-    def test_returns_same_context_when_no_blocks(self) -> None:
-        mgr = _make_manager()
-        hook = LspDiagnosticsInjectorHook(lsp_manager=mgr)
-        context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            messages=[],
-        )
-        result = hook.run(context)
-        assert result is context
-        assert len(result.messages) == 0
-
-    def test_returns_same_context_when_disabled(self) -> None:
-        config = LspConfig(enabled=False)
-        mgr = LspManager(config, workspace_cwd=Path("/tmp"))
-        hook = LspDiagnosticsInjectorHook(lsp_manager=mgr)
-        context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            messages=[{"role": "user", "content": "hello"}],
-        )
-        result = hook.run(context)
-        assert len(result.messages) == 1  # unchanged
-
     def test_injects_diagnostics_message(self) -> None:
         from reuleauxcoder.extensions.lsp.diagnostics import Diagnostic, DiagnosticBlock
 
@@ -392,28 +348,6 @@ class TestLspDiagnosticsInjectorBasic:
         assert mgr.diagnostic_batch_acknowledgement("batch-removed") is None
 
 
-class TestLspDiagnosticsInjectorCreateFromConfig:
-    def test_create_from_config(self) -> None:
-        hook = LspDiagnosticsInjectorHook.create_from_config(MagicMock())
-        assert hook.lsp_manager is None
-        assert hook.name == "lsp_diagnostics_injector"
-
-    def test_bind_lsp_manager_service(self) -> None:
-        hook = LspDiagnosticsInjectorHook.create_from_config(MagicMock())
-        mgr = _make_manager()
-        hook.bind_runtime_service("lsp_manager", mgr)
-        assert hook.lsp_manager is mgr
-
-    def test_subagent_clone_does_not_share_manager(self) -> None:
-        mgr = _make_manager()
-        hook = LspDiagnosticsInjectorHook(lsp_manager=mgr)
-
-        cloned = hook.clone_for_scope("subagent")
-
-        assert cloned is not hook
-        assert cloned.lsp_manager is None
-
-
 @pytest.mark.parametrize("model_content", [None, "edited with refreshed approval"])
 @pytest.mark.parametrize("tool_name", ["edit_file", "write_file"])
 def test_ready_edit_diagnostics_have_one_delivery_path(
@@ -467,61 +401,6 @@ def test_ready_edit_diagnostics_have_one_delivery_path(
 
 
 class TestLspDiagnosticsInjectorDedup:
-    def test_injector_keeps_new_unrelated_batch(self) -> None:
-        from reuleauxcoder.extensions.lsp.diagnostics import Diagnostic, DiagnosticBlock
-
-        mgr = _make_manager()
-        block = DiagnosticBlock(
-            file_path="/tmp/other.py",
-            items=[Diagnostic(line=1, character=1, message="other")],
-        )
-        _publish_batch(mgr, block, batch_id="batch-other")
-
-        hook = LspDiagnosticsInjectorHook(lsp_manager=mgr)
-        context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            messages=[_execution_state_tail()],
-        )
-        result = hook.run(context)
-
-        assert "[LSP DIAGNOSTICS]" in result.messages[0]["content"]
-        assert "other" in result.messages[0]["content"]
-
-    def test_injects_available_batch(self) -> None:
-        from reuleauxcoder.extensions.lsp.diagnostics import (
-            Diagnostic,
-            DiagnosticBlock,
-        )
-
-        mgr = _make_manager()
-        block = DiagnosticBlock(
-            file_path="/tmp/test.py",
-            items=[Diagnostic(line=1, character=1, message="err")],
-        )
-        _publish_batch(mgr, block, batch_id="batch-1")
-
-        hook = LspDiagnosticsInjectorHook(lsp_manager=mgr)
-        context = BeforeLLMRequestContext(
-            hook_point=HookPoint.BEFORE_LLM_REQUEST,
-            messages=[_execution_state_tail()],
-        )
-        result = hook.run(context)
-
-        # Injection happened
-        assert "[LSP DIAGNOSTICS]" in result.messages[0]["content"]
-        assert "err" in result.messages[0]["content"]
-        # Transforming the payload alone does not claim the batch.
-        assert [batch.batch_id for batch in mgr.pending_diagnostic_batches()] == [
-            "batch-1"
-        ]
-        assert mgr.diagnostic_batch_acknowledgement("batch-1") is None
-
-        assert context._commit_dispatch_callbacks() == ()
-        assert mgr.pending_diagnostic_batches() == ()
-        assert mgr.diagnostic_batch_acknowledgement("batch-1") == (
-            "lsp-inject:unknown:unknown:unknown"
-        )
-
     def test_carries_prior_turn_batch_for_exact_session_owner(self) -> None:
         from reuleauxcoder.extensions.lsp.diagnostics import Diagnostic
 

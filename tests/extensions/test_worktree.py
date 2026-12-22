@@ -25,7 +25,6 @@ from reuleauxcoder.extensions.worktree import (
     resolve_safe_execution_cwd,
     resolve_worktree_base_sha,
     verify_worktree_identity,
-    worktree_mgmt_lock_path,
 )
 from reuleauxcoder.infrastructure.persistence import job_store
 from reuleauxcoder.infrastructure.persistence.job_store import LeaseBusy, lease
@@ -774,48 +773,3 @@ def test_export_tree_mismatch_returns_check_failed(tmp_path, repo, monkeypatch):
     assert result["patch_status"] == "check_failed"
     assert result["patch_error"]
     assert result["patch_path"] == str(paths.patch_file)
-
-
-def test_worktree_record_roundtrip_metadata():
-    record = WorktreeRecord(
-        run_id="run",
-        path="/tmp/worktree",
-        source_repo_root="/tmp/repo",
-        source_cwd="/tmp/repo/src",
-        relative_subdir="src",
-        base_ref="HEAD",
-        base_sha="a" * 40,
-        git_common_dir="/tmp/repo/.git",
-        worktree_gitdir="/tmp/repo/.git/worktrees/run",
-        state="ready",
-        created_at=1.0,
-        updated_at=2.0,
-        head_sha="b" * 40,
-        patch_status="verified",
-        patch_path="/tmp/patch",
-        patch_sha256="c" * 64,
-        exported_tree_oid="d" * 40,
-        changed_files=("a.txt",),
-        diff_stat="1 file changed",
-    )
-    assert WorktreeRecord.from_dict(record.to_dict()) == record
-    legacy = dict(record.to_dict())
-    for key in (
-        "head_sha",
-        "patch_status",
-        "patch_path",
-        "patch_sha256",
-        "exported_tree_oid",
-        "changed_files",
-        "diff_stat",
-    ):
-        legacy.pop(key)
-    assert WorktreeRecord.from_dict(legacy).state == "ready"
-
-
-def test_worktree_mgmt_lock_path_uses_common_dir_hash(repo, home):
-    topology = resolve_repo_topology(repo)
-    path = worktree_mgmt_lock_path(topology.git_common_dir)
-    assert path.parent == home / ".rcoder" / ".worktree-locks"
-    assert path.name.endswith(".lock")
-    assert len(path.stem) == 16

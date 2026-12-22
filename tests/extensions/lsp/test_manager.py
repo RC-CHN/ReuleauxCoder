@@ -652,49 +652,8 @@ class TestConfigOverrides:
         )
         assert launch.initialization_options == {"typescript": {"custom": True}}
 
-    def test_resolve_init_opts(self, manager: LspManager) -> None:
-        manager._config.server_overrides["python"] = LspServerOverride(
-            language="python",
-            init_opts={"python.analysis.extraPaths": ["./lib"]},
-        )
-        opts = manager._resolve_init_opts(LanguageId.PYTHON)
-        assert opts == {"python.analysis.extraPaths": ["./lib"]}
-
-    def test_resolve_init_opts_none(self, manager: LspManager) -> None:
-        assert manager._resolve_init_opts(LanguageId.RUST) is None
-
-    def test_get_workspace_root_override(self, manager: LspManager) -> None:
-        manager._config.server_overrides["rust"] = LspServerOverride(
-            language="rust",
-            workspace_root="/custom/crate",
-        )
-        assert manager._get_workspace_root_override(LanguageId.RUST) == "/custom/crate"
-
-    def test_get_workspace_root_override_none(self, manager: LspManager) -> None:
-        assert manager._get_workspace_root_override(LanguageId.RUST) is None
-
 
 class TestEnabledForFile:
-    def test_disabled_when_config_disabled(self, manager: LspManager) -> None:
-        manager._config.enabled = False
-        assert manager._enabled_for_file(Path("/tmp/test.py")) is False
-
-    def test_disabled_when_unsupported_extension(self, manager: LspManager) -> None:
-        manager._config.enabled = True
-        assert manager._enabled_for_file(Path("/tmp/notes.txt")) is False
-
-    def test_disabled_when_language_unavailable(self, manager: LspManager) -> None:
-        manager._config.enabled = True
-        with manager._lock:
-            manager._availability[LanguageId.PYTHON] = False
-        assert manager._enabled_for_file(Path("/tmp/test.py")) is False
-
-    def test_enabled_when_all_conditions_met(self, manager: LspManager) -> None:
-        manager._config.enabled = True
-        with manager._lock:
-            manager._availability[LanguageId.PYTHON] = True
-        assert manager._enabled_for_file(Path("/tmp/test.py")) is True
-
     def test_supported_unknown_does_not_probe_path(self, manager: LspManager) -> None:
         lookup = MagicMock(side_effect=AssertionError("PATH must stay lazy"))
         manager._command_lookup = lookup

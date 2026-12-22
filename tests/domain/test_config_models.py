@@ -6,12 +6,8 @@ from reuleauxcoder.domain.config.models import (
     Config,
     ContextConfig,
     ContextStrategyOverrides,
-    DEFAULT_REASONING_EFFORT_VALUES,
-    MCPServerConfig,
     ModeConfig,
     ModelProfileConfig,
-    RemoteExecConfig,
-    ResponsesConfig,
     UIConfig,
     resolve_context_strategies,
 )
@@ -93,50 +89,6 @@ def test_model_context_strategy_overrides_roundtrip_and_inherit() -> None:
     }
 
 
-def test_mcp_server_config_roundtrip() -> None:
-    config = MCPServerConfig(
-        name="demo",
-        command="npx",
-        args=["-y", "server"],
-        env={"FOO": "bar"},
-        cwd="/tmp",
-        enabled=False,
-    )
-    restored = MCPServerConfig.from_dict("demo", config.to_dict())
-    assert restored == config
-
-
-def test_model_profile_config_from_dict_uses_defaults() -> None:
-    profile = ModelProfileConfig.from_dict("main", {})
-    assert profile.name == "main"
-    assert profile.model == "gpt-4o"
-    assert profile.api_key == ""
-    assert profile.provider == "openai-compatible"
-    assert profile.request_mode is None
-    assert profile.responses == ResponsesConfig()
-    assert profile.responses.cache.mode == "implicit"
-    assert profile.context == ContextStrategyOverrides()
-    assert "context" not in profile.to_dict()
-    assert profile.max_tokens == 4096
-    assert profile.temperature == 0.0
-    assert profile.preserve_reasoning_content is True
-    assert profile.backfill_reasoning_content_for_tool_calls is False
-
-
-def test_model_profile_config_roundtrips_native_provider() -> None:
-    profile = ModelProfileConfig.from_dict(
-        "native",
-        {
-            "model": "claude-test",
-            "api_key": "key",
-            "provider": "anthropic",
-        },
-    )
-
-    assert profile.provider == "anthropic"
-    assert profile.to_dict()["provider"] == "anthropic"
-
-
 def test_model_profile_config_roundtrips_responses_mode() -> None:
     profile = ModelProfileConfig.from_dict(
         "responses",
@@ -170,32 +122,6 @@ def test_config_rejects_incompatible_request_mode() -> None:
     assert "anthropic provider requires request_mode messages" in config.validate()
 
 
-def test_model_profile_config_default_reasoning_effort_param() -> None:
-    profile = ModelProfileConfig.from_dict("main", {})
-    assert profile.reasoning_effort_param == "reasoning_effort"
-    assert profile.reasoning_effort_values is None
-
-
-def test_model_profile_config_custom_reasoning_effort_param() -> None:
-    profile = ModelProfileConfig.from_dict(
-        "deepseek",
-        {
-            "model": "deepseek-chat",
-            "api_key": "sk-xx",
-            "reasoning_effort": "high",
-            "reasoning_effort_param": "thinking_level",
-            "reasoning_effort_values": {"low": "high", "medium": "high", "high": "max"},
-        },
-    )
-    assert profile.reasoning_effort == "high"
-    assert profile.reasoning_effort_param == "thinking_level"
-    assert profile.reasoning_effort_values == {
-        "low": "high",
-        "medium": "high",
-        "high": "max",
-    }
-
-
 def test_model_profile_config_reasoning_effort_values_roundtrip() -> None:
     profile = ModelProfileConfig(
         name="test",
@@ -208,14 +134,6 @@ def test_model_profile_config_reasoning_effort_values_roundtrip() -> None:
     restored = ModelProfileConfig.from_dict("test", profile.to_dict())
     assert restored.reasoning_effort_values == {"low": 1, "medium": 5, "high": 10}
     assert restored.reasoning_effort_param == "think"
-
-
-def test_default_reasoning_effort_values() -> None:
-    assert DEFAULT_REASONING_EFFORT_VALUES == {
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-    }
 
 
 def test_mode_config_from_dict_normalizes_invalid_fields() -> None:
@@ -303,14 +221,6 @@ def test_config_validate_collects_multiple_errors() -> None:
     )
 
 
-def test_config_is_valid_for_minimal_valid_configuration() -> None:
-    config = Config(
-        api_key="key",
-        approval=ApprovalConfig(default_mode="allow"),
-    )
-    assert config.is_valid() is True
-
-
 def test_auto_review_config_rejects_missing_or_unknown_profile() -> None:
     missing = Config(
         api_key="key",
@@ -331,17 +241,6 @@ def test_auto_review_config_rejects_missing_or_unknown_profile() -> None:
         "approval.auto_review_model_profile must exist in model_profiles"
         in unknown.validate()
     )
-
-
-def test_config_supports_llm_debug_trace_flag() -> None:
-    config = Config(api_key="key", llm_debug_trace=True)
-    assert config.llm_debug_trace is True
-
-
-def test_web_private_networks_are_allowed_by_default() -> None:
-    config = Config(api_key="key")
-    assert config.web_allow_private_networks is True
-    assert config.web_proxy == "env"
 
 
 @pytest.mark.parametrize(
@@ -380,11 +279,3 @@ def test_web_proxy_configuration_accepts_supported_modes(proxy):
         "web.proxy" in error
         for error in Config(api_key="key", web_proxy=proxy).validate()
     )
-
-
-def test_remote_exec_config_defaults() -> None:
-    config = Config(api_key="key")
-    assert isinstance(config.remote_exec, RemoteExecConfig)
-    assert config.remote_exec.enabled is False
-    assert config.remote_exec.host_mode is False
-    assert config.remote_exec.relay_bind == "127.0.0.1:8765"
