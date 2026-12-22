@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.0 - 2026-12-22
+
+- Add non-interactive `rcoder exec` and `rcoder review` worker entry points with machine-readable JSON handoffs (`-o`), `read-only` and `workspace-auto` policies, `--check-argv` / `--artifact` / `--protect` verification gates, unified workspace locks shared with `rcoder job`, and synchronous no-progress Goal circuit breaking.
+- Add `--worktree` parallel isolation for `rcoder exec`: detached Git worktrees under a private run store, 3-layer configuration inheritance, sanitized Git/venv/cache environments, double temp-index verified `changes.patch` export (including gitignored `.rcoder` handling and submodule refusal), safe `rcoder exec cleanup`, and Windows Job Object teardown hardening.
+- Modernize default built-in tool approval rules so in-workspace file writes, shell, web, and subagent tools default to `allow` while retaining external-workspace write approval, dangerous shell command guards, and MCP approval requirements.
+- Enforce a strict downward layer DAG with zero runtime import cycles across the core package (`tests/architecture/test_layer_dag.py`), decomposing session persistence, agent tool/steering pipelines, subagent execution/mailbox/restore, LSP client/manager, remote execution, LLM streaming, and built-in web/shell tools.
+- Consolidate duplicated runtime code across Windows Job Object ownership, worktree/exec helpers, RPC chunked uploads, LLM provider chunks/sanitizer, session validation/restore, LSP sync/error handling, process access, MCP bookkeeping, and runner cleanup, and streamline redundant unit tests.
+- Distribute a reusable, model-agnostic companion Agent Skill at `skills/rcoder-worker/SKILL.md` (with CLI/config and workflow references) for delegating tasks and parallel worktree runs to `rcoder`.
+
 ## 0.12.1 - 2026-11-19
 
 - Continue eligible active goals after a normal text reply or the turn's tool-call limit. The next turn keeps the same history and tools, eliminating the extra handoff request at the turn limit. User input takes priority over automatic continuation.
