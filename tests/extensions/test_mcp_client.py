@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reuleauxcoder.domain.agent.tool_outcome import ToolOutcomeStatus
+from reuleauxcoder.domain.agent.tool_outcome import ToolOutcome, ToolOutcomeStatus
 from reuleauxcoder.extensions.mcp.adapter import MCPTool
 from reuleauxcoder.extensions.mcp.client import (
     MCPClient,
@@ -43,6 +43,36 @@ def _client() -> tuple[MCPClient, _Writer]:
     client._writer = writer
     client._reader = object()
     return client, writer
+
+
+def _execute_adapter(client) -> ToolOutcome:
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def run_loop() -> None:
+        asyncio.set_event_loop(loop)
+        loop.call_soon(ready.set)
+        loop.run_forever()
+
+    thread = threading.Thread(target=run_loop)
+    thread.start()
+    try:
+        assert ready.wait(timeout=2)
+        tool = MCPTool(
+            client,
+            MCPToolInfo(
+                name="mutate",
+                description="Mutate",
+                input_schema={"type": "object"},
+                server_name="test",
+            ),
+            loop,
+        )
+        return tool.execute()
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2)
+        loop.close()
 
 
 def test_mcp_cancel_removes_pending_then_notifies_exact_request_id() -> None:
@@ -226,33 +256,7 @@ def test_mcp_adapter_projects_reported_error_as_safe_failure() -> None:
                 error_content_items=1,
             )
 
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
-
-    def run_loop() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    assert ready.wait(timeout=2)
-    try:
-        tool = MCPTool(
-            _Client(),
-            MCPToolInfo(
-                name="mutate",
-                description="Mutate",
-                input_schema={"type": "object"},
-                server_name="test",
-            ),
-            loop,
-        )
-        outcome = tool.execute()
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2)
-        loop.close()
+    outcome = _execute_adapter(_Client())
 
     assert outcome.status is ToolOutcomeStatus.FAILED
     assert outcome.metadata == {
@@ -277,33 +281,7 @@ def test_mcp_adapter_projects_protocol_error_as_safe_failure() -> None:
         async def call_tool(self, *_args, **_kwargs):
             raise MCPToolResultProtocolError(secret, request_id=43)
 
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
-
-    def run_loop() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    assert ready.wait(timeout=2)
-    try:
-        tool = MCPTool(
-            _Client(),
-            MCPToolInfo(
-                name="mutate",
-                description="Mutate",
-                input_schema={"type": "object"},
-                server_name="test",
-            ),
-            loop,
-        )
-        outcome = tool.execute()
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2)
-        loop.close()
+    outcome = _execute_adapter(_Client())
 
     assert outcome.status is ToolOutcomeStatus.FAILED
     assert outcome.metadata == {
@@ -327,33 +305,7 @@ def test_mcp_adapter_rejects_unknown_result_type_as_safe_failure() -> None:
         async def call_tool(self, *_args, **_kwargs):
             return {"unexpected": secret}
 
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
-
-    def run_loop() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    assert ready.wait(timeout=2)
-    try:
-        tool = MCPTool(
-            _Client(),
-            MCPToolInfo(
-                name="mutate",
-                description="Mutate",
-                input_schema={"type": "object"},
-                server_name="test",
-            ),
-            loop,
-        )
-        outcome = tool.execute()
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2)
-        loop.close()
+    outcome = _execute_adapter(_Client())
 
     assert outcome.status is ToolOutcomeStatus.FAILED
     assert outcome.metadata == {
@@ -704,33 +656,7 @@ def test_mcp_adapter_reports_cancelled_with_unknown_effect_state() -> None:
         async def call_tool(self, *_args, **_kwargs):
             raise MCPToolRequestCancelled(42)
 
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
-
-    def run_loop() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    assert ready.wait(timeout=2)
-    try:
-        tool = MCPTool(
-            _Client(),
-            MCPToolInfo(
-                name="mutate",
-                description="Mutate",
-                input_schema={"type": "object"},
-                server_name="test",
-            ),
-            loop,
-        )
-        outcome = tool.execute()
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2)
-        loop.close()
+    outcome = _execute_adapter(_Client())
 
     assert outcome.status is ToolOutcomeStatus.CANCELLED
     assert outcome.metadata == {
@@ -750,33 +676,7 @@ def test_mcp_adapter_reports_lost_in_flight_result_as_unknown() -> None:
         async def call_tool(self, *_args, **_kwargs):
             raise MCPRequestTransportLost(secret, request_id=17)
 
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
-
-    def run_loop() -> None:
-        asyncio.set_event_loop(loop)
-        loop.call_soon(ready.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run_loop)
-    thread.start()
-    assert ready.wait(timeout=2)
-    try:
-        tool = MCPTool(
-            _Client(),
-            MCPToolInfo(
-                name="mutate",
-                description="Mutate",
-                input_schema={"type": "object"},
-                server_name="test",
-            ),
-            loop,
-        )
-        outcome = tool.execute()
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2)
-        loop.close()
+    outcome = _execute_adapter(_Client())
 
     assert outcome.status is ToolOutcomeStatus.FAILED
     assert outcome.metadata == {

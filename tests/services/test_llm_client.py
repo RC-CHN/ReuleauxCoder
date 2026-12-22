@@ -91,56 +91,109 @@ def test_sanitize_messages_backfills_empty_assistant_content_in_tool_turn() -> N
     assert sanitized[2]["reasoning_content"] == "reasoning only after tool"
 
 
-def test_sanitize_messages_backfills_reasoning_content_for_assistant_tool_calls() -> (
-    None
-):
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
+def _assistant_tool_turn_messages(
+    reasoning_content: str | None = None,
+) -> list[dict[str, object]]:
+    message: dict[str, object] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "tool_1",
+                "type": "function",
+                "function": {"name": "glob", "arguments": "{}"},
+            }
+        ],
+    }
+    if reasoning_content is not None:
+        message["reasoning_content"] = reasoning_content
+    return [
+        message,
         {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
     ]
 
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        backfill_reasoning_content_for_tool_calls=True,
-    )
 
-    assert sanitized[0]["reasoning_content"] == "[PLACE_HOLDER]"
+@pytest.mark.parametrize(
+    ("input_reasoning", "sanitize_kwargs", "expected_reasoning"),
+    [
+        pytest.param(
+            None,
+            {
+                "preserve_reasoning_content": True,
+                "backfill_reasoning_content_for_tool_calls": True,
+            },
+            "[PLACE_HOLDER]",
+            id="backfills-missing-reasoning",
+        ),
+        pytest.param(
+            None,
+            {
+                "preserve_reasoning_content": True,
+                "backfill_reasoning_content_for_tool_calls": False,
+            },
+            None,
+            id="no-backfill-when-disabled",
+        ),
+        pytest.param(
+            "need to inspect files first",
+            {
+                "preserve_reasoning_content": True,
+                "require_reasoning_content_for_tool_calls": True,
+            },
+            "need to inspect files first",
+            id="keeps-present-reasoning",
+        ),
+        pytest.param(
+            None,
+            {
+                "preserve_reasoning_content": True,
+                "reasoning_replay_mode": "none",
+            },
+            None,
+            id="does-not-require-without-replay-mode",
+        ),
+        pytest.param(
+            None,
+            {
+                "preserve_reasoning_content": True,
+                "reasoning_replay_mode": "tool_calls",
+            },
+            "[PLACE_HOLDER]",
+            id="replays-tool-reasoning",
+        ),
+        pytest.param(
+            None,
+            {
+                "preserve_reasoning_content": True,
+                "require_reasoning_content_for_tool_calls": True,
+            },
+            "[PLACE_HOLDER]",
+            id="fallbacks-empty-required-reasoning",
+        ),
+        pytest.param(
+            "hidden",
+            {
+                "preserve_reasoning_content": False,
+                "backfill_reasoning_content_for_tool_calls": True,
+            },
+            None,
+            id="strips-when-preserve-disabled",
+        ),
+    ],
+)
+def test_sanitize_messages_tool_turn_reasoning_policy(
+    input_reasoning: str | None,
+    sanitize_kwargs: dict[str, object],
+    expected_reasoning: str | None,
+) -> None:
+    messages = _assistant_tool_turn_messages(input_reasoning)
 
+    sanitized = sanitize_messages_for_llm(messages, **sanitize_kwargs)
 
-def test_sanitize_messages_does_not_backfill_when_disabled() -> None:
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        backfill_reasoning_content_for_tool_calls=False,
-    )
-
-    assert "reasoning_content" not in sanitized[0]
+    if expected_reasoning is None:
+        assert "reasoning_content" not in sanitized[0]
+    else:
+        assert sanitized[0]["reasoning_content"] == expected_reasoning
 
 
 def test_sanitize_messages_drops_reasoning_for_non_tool_assistant_by_default() -> None:
@@ -158,84 +211,6 @@ def test_sanitize_messages_drops_reasoning_for_non_tool_assistant_by_default() -
     )
 
     assert "reasoning_content" not in sanitized[0]
-
-
-def test_sanitize_messages_keeps_reasoning_for_tool_assistant_when_present() -> None:
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "reasoning_content": "need to inspect files first",
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        require_reasoning_content_for_tool_calls=True,
-    )
-
-    assert sanitized[0]["reasoning_content"] == "need to inspect files first"
-
-
-def test_sanitize_messages_does_not_require_tool_reasoning_without_replay_mode() -> (
-    None
-):
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        reasoning_replay_mode="none",
-    )
-
-    assert "reasoning_content" not in sanitized[0]
-
-
-def test_sanitize_messages_replays_tool_reasoning_by_mode() -> None:
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        reasoning_replay_mode="tool_calls",
-    )
-
-    assert sanitized[0]["reasoning_content"] == "[PLACE_HOLDER]"
 
 
 def test_sanitize_messages_replays_all_assistant_reasoning_within_tool_turn() -> None:
@@ -334,59 +309,6 @@ def test_sanitize_messages_backfills_missing_reasoning_for_non_tool_assistant_in
     assert sanitized[1]["reasoning_content"] == "I need background jobs"
     # Injected non-tool-call assistant gets backfilled
     assert sanitized[3]["reasoning_content"] == "[PLACE_HOLDER]"
-
-
-def test_sanitize_messages_fallbacks_empty_reasoning_for_tool_assistant_when_required() -> (
-    None
-):
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=True,
-        require_reasoning_content_for_tool_calls=True,
-    )
-
-    assert sanitized[0]["reasoning_content"] == "[PLACE_HOLDER]"
-
-
-def test_sanitize_messages_strips_reasoning_content_when_preserve_disabled() -> None:
-    messages = [
-        {
-            "role": "assistant",
-            "content": None,
-            "reasoning_content": "hidden",
-            "tool_calls": [
-                {
-                    "id": "tool_1",
-                    "type": "function",
-                    "function": {"name": "glob", "arguments": "{}"},
-                }
-            ],
-        },
-        {"role": "tool", "tool_call_id": "tool_1", "content": "ok"},
-    ]
-
-    sanitized = sanitize_messages_for_llm(
-        messages,
-        preserve_reasoning_content=False,
-        backfill_reasoning_content_for_tool_calls=True,
-    )
-
-    assert "reasoning_content" not in sanitized[0]
 
 
 def test_sanitize_messages_repairs_tool_responses_appended_after_session_exit() -> None:

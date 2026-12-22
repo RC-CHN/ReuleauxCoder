@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -28,6 +29,57 @@ from reuleauxcoder.domain.runtime import tool_outcome_from_dict
 
 class _UnusedLLM:
     model = "unused"
+
+
+@contextmanager
+def _provider_server(monkeypatch, handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    for name in (
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _configured_root_agent(
+    tmp_path: Path,
+    server: ThreadingHTTPServer,
+    *,
+    tools=(),
+    max_tokens: int = 128,
+) -> Agent:
+    profile = ModelProfileConfig(
+        name="sub",
+        model="test",
+        api_key="test",
+        base_url=f"http://127.0.0.1:{server.server_port}/v1",
+        max_tokens=max_tokens,
+        max_context_tokens=4096,
+    )
+    config = Config(
+        model_profiles={"sub": profile},
+        active_model_profile="sub",
+        active_main_model_profile="sub",
+        active_sub_model_profile="sub",
+    )
+    root = Agent(llm=_UnusedLLM(), tools=list(tools), config=config)
+    root.current_session_id = "session"
+    root.runtime_working_directory = str(tmp_path)
+    return root
 
 
 def test_worker_broker_call_ids_are_unique_when_generated_concurrently() -> None:
@@ -382,58 +434,41 @@ class _GuidanceHandler(BaseHTTPRequestHandler):
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 def test_isolated_worker_runs_model_loop_in_spawn_process(monkeypatch, finish_reason) -> None:
     monkeypatch.setattr(_StreamingHandler, "finish_reason", finish_reason)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StreamingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    cancel = threading.Event()
-    broker_agent = Agent(llm=_UnusedLLM(), tools=[], agent_id="child-success")
-    broker = ParentToolBroker(
-        broker_agent,
-        cancellation_event=cancel,
-        event_sink=None,
-    )
-    spec = WorkerSpec(
-        job_id="sj_success",
-        agent_id="child-success",
-        session_id="session",
-        session_generation=0,
-        worker_generation=1,
-        cancellation_epoch=0,
-        delegated_prompt="Return the result.",
-        llm_kwargs={
-            "model": "test",
-            "api_key": "test",
-            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
-            "temperature": 0.0,
-            "max_tokens": 64,
-        },
-        tools=(),
-        max_context_tokens=4096,
-        max_rounds=2,
-        max_tool_calls=2,
-        max_tokens=4096,
-    )
-    try:
+    with _provider_server(monkeypatch, _StreamingHandler) as server:
+        cancel = threading.Event()
+        broker_agent = Agent(llm=_UnusedLLM(), tools=[], agent_id="child-success")
+        broker = ParentToolBroker(
+            broker_agent,
+            cancellation_event=cancel,
+            event_sink=None,
+        )
+        spec = WorkerSpec(
+            job_id="sj_success",
+            agent_id="child-success",
+            session_id="session",
+            session_generation=0,
+            worker_generation=1,
+            cancellation_epoch=0,
+            delegated_prompt="Return the result.",
+            llm_kwargs={
+                "model": "test",
+                "api_key": "test",
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                "temperature": 0.0,
+                "max_tokens": 64,
+            },
+            tools=(),
+            max_context_tokens=4096,
+            max_rounds=2,
+            max_tool_calls=2,
+            max_tokens=4096,
+        )
         result = run_isolated_worker(
             spec,
             broker,
             cancel_event=cancel,
             timeout_seconds=5,
         )
-    finally:
-        server.shutdown()
-        server.server_close()
 
     if finish_reason == "length":
         assert result.status == "failed"
@@ -451,50 +486,21 @@ def test_isolated_worker_runs_model_loop_in_spawn_process(monkeypatch, finish_re
 def test_manager_runs_background_job_through_isolated_worker(
     monkeypatch, tmp_path
 ) -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StreamingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    profile = ModelProfileConfig(
-        name="sub",
-        model="test",
-        api_key="test",
-        base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        max_tokens=64,
-        max_context_tokens=4096,
-    )
-    config = Config(
-        model_profiles={"sub": profile},
-        active_model_profile="sub",
-        active_main_model_profile="sub",
-        active_sub_model_profile="sub",
-    )
-    root = Agent(llm=_UnusedLLM(), tools=[], config=config)
-    root.current_session_id = "session"
-    root.runtime_working_directory = str(tmp_path)
-    goal = root.goal_controller.create("Verify isolated work", None)
-    manager = get_subagent_manager(root)
-    try:
-        job_id = manager.submit_background(
-            parent_agent=root,
-            task="Return a final result",
-            mode="explore",
-            timeout_seconds=5,
-            auto_verify=False,
-        )
-        job = manager.wait_job(job_id, timeout=8)
-    finally:
-        manager.shutdown()
-        server.shutdown()
-        server.server_close()
+    with _provider_server(monkeypatch, _StreamingHandler) as server:
+        root = _configured_root_agent(tmp_path, server, max_tokens=64)
+        goal = root.goal_controller.create("Verify isolated work", None)
+        manager = get_subagent_manager(root)
+        try:
+            job_id = manager.submit_background(
+                parent_agent=root,
+                task="Return a final result",
+                mode="explore",
+                timeout_seconds=5,
+                auto_verify=False,
+            )
+            job = manager.wait_job(job_id, timeout=8)
+        finally:
+            manager.shutdown()
 
     assert job is not None
     assert job.status == "completed"
@@ -511,55 +517,26 @@ def test_worker_tool_call_round_trips_through_parent_broker(
     monkeypatch, tmp_path
 ) -> None:
     _ToolCallingHandler.requests = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _ToolCallingHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "demo.txt").write_text("broker evidence\n", encoding="utf-8")
-    (tmp_path / "other.txt").write_text("second broker result\n", encoding="utf-8")
-    profile = ModelProfileConfig(
-        name="sub",
-        model="test",
-        api_key="test",
-        base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        max_tokens=128,
-        max_context_tokens=4096,
-    )
-    config = Config(
-        model_profiles={"sub": profile},
-        active_model_profile="sub",
-        active_main_model_profile="sub",
-        active_sub_model_profile="sub",
-    )
-    read_tool = ReadFileTool()
-    read_tool.backend.context.cwd = str(tmp_path)
-    read_tool.backend.context.workspace_root = str(tmp_path)
-    read_tool.backend.workspace = LocalWorkspacePort(tmp_path, cwd=tmp_path)
-    root = Agent(llm=_UnusedLLM(), tools=[read_tool], config=config)
-    root.current_session_id = "session"
-    root.runtime_working_directory = str(tmp_path)
-    manager = get_subagent_manager(root)
-    try:
-        job_id = manager.submit_background(
-            parent_agent=root,
-            task="Read demo.txt",
-            mode="explore",
-            timeout_seconds=8,
-            auto_verify=False,
-        )
-        job = manager.wait_job(job_id, timeout=10)
-    finally:
-        manager.shutdown()
-        server.shutdown()
-        server.server_close()
+    with _provider_server(monkeypatch, _ToolCallingHandler) as server:
+        (tmp_path / "demo.txt").write_text("broker evidence\n", encoding="utf-8")
+        (tmp_path / "other.txt").write_text("second broker result\n", encoding="utf-8")
+        read_tool = ReadFileTool()
+        read_tool.backend.context.cwd = str(tmp_path)
+        read_tool.backend.context.workspace_root = str(tmp_path)
+        read_tool.backend.workspace = LocalWorkspacePort(tmp_path, cwd=tmp_path)
+        root = _configured_root_agent(tmp_path, server, tools=[read_tool])
+        manager = get_subagent_manager(root)
+        try:
+            job_id = manager.submit_background(
+                parent_agent=root,
+                task="Read demo.txt",
+                mode="explore",
+                timeout_seconds=8,
+                auto_verify=False,
+            )
+            job = manager.wait_job(job_id, timeout=10)
+        finally:
+            manager.shutdown()
 
     assert job is not None and job.status == "completed"
     assert job.structured_result is not None
@@ -581,59 +558,30 @@ def test_worker_tool_call_round_trips_through_parent_broker(
 def test_manager_cancel_hard_kills_worker_stuck_in_provider_request(
     monkeypatch, tmp_path
 ) -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _HungRequestHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    profile = ModelProfileConfig(
-        name="sub",
-        model="test",
-        api_key="test",
-        base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        max_tokens=128,
-        max_context_tokens=4096,
-    )
-    config = Config(
-        model_profiles={"sub": profile},
-        active_model_profile="sub",
-        active_main_model_profile="sub",
-        active_sub_model_profile="sub",
-    )
-    root = Agent(llm=_UnusedLLM(), tools=[], config=config)
-    root.current_session_id = "session"
-    root.runtime_working_directory = str(tmp_path)
-    manager = get_subagent_manager(root)
-    try:
-        job_id = manager.submit_background(
-            parent_agent=root,
-            task="This request will hang",
-            mode="explore",
-            timeout_seconds=30,
-            auto_verify=False,
-        )
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            job = manager.get_job(job_id)
-            if job is not None and job.status == "running":
-                break
-            time.sleep(0.01)
-        time.sleep(0.2)
-        started = time.monotonic()
-        assert manager.cancel_job(job_id) is True
-        job = manager.wait_job(job_id, timeout=3)
-        elapsed = time.monotonic() - started
-    finally:
-        manager.shutdown(wait=False)
-        server.shutdown()
-        server.server_close()
+    with _provider_server(monkeypatch, _HungRequestHandler) as server:
+        root = _configured_root_agent(tmp_path, server)
+        manager = get_subagent_manager(root)
+        try:
+            job_id = manager.submit_background(
+                parent_agent=root,
+                task="This request will hang",
+                mode="explore",
+                timeout_seconds=30,
+                auto_verify=False,
+            )
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                job = manager.get_job(job_id)
+                if job is not None and job.status == "running":
+                    break
+                time.sleep(0.01)
+            time.sleep(0.2)
+            started = time.monotonic()
+            assert manager.cancel_job(job_id) is True
+            job = manager.wait_job(job_id, timeout=3)
+            elapsed = time.monotonic() - started
+        finally:
+            manager.shutdown(wait=False)
 
     assert job is not None
     assert job.status in {"cancelled", "killed"}
@@ -646,73 +594,46 @@ def test_guidance_parks_and_resumes_same_job_with_stable_replay_prefix(
     monkeypatch, tmp_path
 ) -> None:
     _GuidanceHandler.requests = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _GuidanceHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    profile = ModelProfileConfig(
-        name="sub",
-        model="test",
-        api_key="test",
-        base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        max_tokens=128,
-        max_context_tokens=4096,
-    )
-    config = Config(
-        model_profiles={"sub": profile},
-        active_model_profile="sub",
-        active_main_model_profile="sub",
-        active_sub_model_profile="sub",
-    )
-    root = Agent(llm=_UnusedLLM(), tools=[RequestGuidanceTool()], config=config)
-    root.current_session_id = "session"
-    root.runtime_working_directory = str(tmp_path)
-    manager = get_subagent_manager(root)
-    try:
-        job_id = manager.submit_background(
-            parent_agent=root,
-            task="Ask before choosing an API",
-            mode="explore",
-            timeout_seconds=8,
-            auto_verify=False,
+    with _provider_server(monkeypatch, _GuidanceHandler) as server:
+        root = _configured_root_agent(
+            tmp_path, server, tools=[RequestGuidanceTool()]
         )
-        deadline = time.monotonic() + 8
-        parked = None
-        while time.monotonic() < deadline:
-            parked = manager.get_job(job_id)
-            if parked is not None and parked.status == "blocked":
-                break
-            time.sleep(0.02)
-        assert parked is not None and parked.status == "blocked"
-        assert parked.guidance_request_id
-        assert parked.resume_reference
-        checkpoint_payload = json.loads(
-            Path(parked.resume_reference).read_text(encoding="utf-8")
-        )
-        assert checkpoint_payload["content_hash"]
-        assert checkpoint_payload["metadata"]["checkpoint_id"].startswith("cp_")
-        assert checkpoint_payload["metadata"]["tool_adjacency_complete"] is True
-        assert checkpoint_payload["metadata"]["worker_generation"] == 1
-        assert manager.wait_for_parent_activity(root.agent_id, timeout=0) is True
+        manager = get_subagent_manager(root)
+        try:
+            job_id = manager.submit_background(
+                parent_agent=root,
+                task="Ask before choosing an API",
+                mode="explore",
+                timeout_seconds=8,
+                auto_verify=False,
+            )
+            deadline = time.monotonic() + 8
+            parked = None
+            while time.monotonic() < deadline:
+                parked = manager.get_job(job_id)
+                if parked is not None and parked.status == "blocked":
+                    break
+                time.sleep(0.02)
+            assert parked is not None and parked.status == "blocked"
+            assert parked.guidance_request_id
+            assert parked.resume_reference
+            checkpoint_payload = json.loads(
+                Path(parked.resume_reference).read_text(encoding="utf-8")
+            )
+            assert checkpoint_payload["content_hash"]
+            assert checkpoint_payload["metadata"]["checkpoint_id"].startswith("cp_")
+            assert checkpoint_payload["metadata"]["tool_adjacency_complete"] is True
+            assert checkpoint_payload["metadata"]["worker_generation"] == 1
+            assert manager.wait_for_parent_activity(root.agent_id, timeout=0) is True
 
-        assert manager.send_message(
-            job_id,
-            "Preserve the public v1 API and add compatibility internally.",
-            sender_agent_id=root.agent_id,
-        )
-        completed = manager.wait_job(job_id, timeout=8)
-    finally:
-        manager.shutdown()
-        server.shutdown()
-        server.server_close()
+            assert manager.send_message(
+                job_id,
+                "Preserve the public v1 API and add compatibility internally.",
+                sender_agent_id=root.agent_id,
+            )
+            completed = manager.wait_job(job_id, timeout=8)
+        finally:
+            manager.shutdown()
 
     assert completed is not None and completed.id == job_id
     assert completed.status == "completed"
@@ -749,57 +670,30 @@ def test_directive_arriving_during_provider_round_survives_immediate_park(
         request_seen = threading.Event()
         release_response = threading.Event()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    for name in (
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    profile = ModelProfileConfig(
-        name="sub",
-        model="test",
-        api_key="test",
-        base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        max_tokens=128,
-        max_context_tokens=4096,
-    )
-    config = Config(
-        model_profiles={"sub": profile},
-        active_model_profile="sub",
-        active_main_model_profile="sub",
-        active_sub_model_profile="sub",
-    )
-    root = Agent(llm=_UnusedLLM(), tools=[RequestGuidanceTool()], config=config)
-    root.current_session_id = "session"
-    root.runtime_working_directory = str(tmp_path)
-    manager = get_subagent_manager(root)
-    try:
-        job_id = manager.submit_background(
-            parent_agent=root,
-            task="Ask before choosing an API",
-            mode="explore",
-            timeout_seconds=8,
-            auto_verify=False,
+    with _provider_server(monkeypatch, Handler) as server:
+        root = _configured_root_agent(
+            tmp_path, server, tools=[RequestGuidanceTool()]
         )
-        assert Handler.request_seen.wait(timeout=3)
-        assert manager.send_message(
-            job_id,
-            "Use the compatibility API sent during the active provider round.",
-        )
-        time.sleep(0.1)
-        Handler.release_response.set()
-        completed = manager.wait_job(job_id, timeout=8)
-    finally:
-        Handler.release_response.set()
-        manager.shutdown()
-        server.shutdown()
-        server.server_close()
+        manager = get_subagent_manager(root)
+        try:
+            job_id = manager.submit_background(
+                parent_agent=root,
+                task="Ask before choosing an API",
+                mode="explore",
+                timeout_seconds=8,
+                auto_verify=False,
+            )
+            assert Handler.request_seen.wait(timeout=3)
+            assert manager.send_message(
+                job_id,
+                "Use the compatibility API sent during the active provider round.",
+            )
+            time.sleep(0.1)
+            Handler.release_response.set()
+            completed = manager.wait_job(job_id, timeout=8)
+        finally:
+            Handler.release_response.set()
+            manager.shutdown()
 
     assert completed is not None and completed.status == "completed"
     assert len(Handler.requests) == 2

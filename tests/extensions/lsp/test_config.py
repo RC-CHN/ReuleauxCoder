@@ -1,7 +1,7 @@
 import pytest
 
 from reuleauxcoder.domain.config.models import Config
-from reuleauxcoder.extensions.lsp.config import LspConfig, LspServerOverride
+from reuleauxcoder.extensions.lsp.config import LspConfig
 
 
 class TestLspConfigDefaults:
@@ -14,13 +14,6 @@ class TestLspConfigDefaults:
         assert lsp.max_diagnostics == 20
         assert lsp.include_warnings is True
         assert lsp.typescript_mode == "auto"
-        assert lsp.server_overrides == {}
-
-    def test_defaults_when_lsp_is_none(self) -> None:
-        config = Config()
-        config.lsp = None  # type: ignore[attr-defined]
-        lsp = LspConfig.from_config(config)
-        assert lsp.enabled is True
         assert lsp.server_overrides == {}
 
     def test_parse_basic(self) -> None:
@@ -90,13 +83,17 @@ class TestLspConfigDefaults:
                         "python.analysis.extraPaths": ["./lib"],
                     },
                 },
+                "rust": {
+                    "workspace_root": "/custom/root",
+                },
             }
         }
         lsp = LspConfig.from_config(config)
-        assert len(lsp.server_overrides) == 2
+        assert len(lsp.server_overrides) == 3
 
         cpp = lsp.get_override("cpp")
         assert cpp is not None
+        assert cpp.language == "cpp"
         assert cpp.cmd == "clangd"
         assert cpp.args == ["--compile-commands-dir=build"]
         assert cpp.workspace_root == "build"
@@ -104,42 +101,31 @@ class TestLspConfigDefaults:
 
         py_ = lsp.get_override("python")
         assert py_ is not None
+        assert py_.language == "python"
         assert py_.cmd == "pyright-langserver"
+        assert py_.workspace_root is None
         assert py_.init_opts == {"python.analysis.extraPaths": ["./lib"]}
 
-    def test_get_override_missing(self) -> None:
+        rust = lsp.get_override("rust")
+        assert rust is not None
+        assert rust.language == "rust"
+        assert rust.cmd is None
+        assert rust.args is None
+        assert rust.workspace_root == "/custom/root"
+        assert rust.init_opts is None
+
+    @pytest.mark.parametrize(
+        "servers",
+        [
+            pytest.param({}, id="empty"),
+            pytest.param(None, id="null"),
+        ],
+    )
+    def test_empty_or_null_servers_mapping_is_treated_as_no_overrides(
+        self, servers: dict | None
+    ) -> None:
         config = Config()
-        config.lsp = {"servers": {}}  # type: ignore[attr-defined]
+        config.lsp = {"servers": servers}  # type: ignore[attr-defined]
         lsp = LspConfig.from_config(config)
+        assert lsp.server_overrides == {}
         assert lsp.get_override("rust") is None
-
-    def test_empty_servers_dict(self) -> None:
-        config = Config()
-        config.lsp = {"servers": {}}  # type: ignore[attr-defined]
-        lsp = LspConfig.from_config(config)
-        assert lsp.server_overrides == {}
-
-    def test_servers_is_none(self) -> None:
-        config = Config()
-        config.lsp = {"servers": None}  # type: ignore[attr-defined]
-        lsp = LspConfig.from_config(config)
-        assert lsp.server_overrides == {}
-
-
-class TestLspServerOverride:
-    def test_default_fields(self) -> None:
-        ov = LspServerOverride(language="python")
-        assert ov.language == "python"
-        assert ov.cmd is None
-        assert ov.args is None
-        assert ov.workspace_root is None
-        assert ov.init_opts is None
-
-    def test_partial_override(self) -> None:
-        """Only set workspace_root, leave cmd/args as default."""
-        ov = LspServerOverride(
-            language="rust",
-            workspace_root="/custom/root",
-        )
-        assert ov.cmd is None
-        assert ov.workspace_root == "/custom/root"

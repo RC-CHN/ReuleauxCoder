@@ -56,6 +56,67 @@ def _request_envelopes(
     ]
 
 
+def _save_session_with_replay_tail(
+    store: SessionStore,
+    *,
+    session_id: str,
+    persisted_content: str,
+    tail_content: str,
+) -> str:
+    ledger = HistoryLedger()
+    first = {"role": "user", "content": persisted_content}
+    tail = {"role": "assistant", "content": tail_content}
+    first_event = ledger.append_message(first, source="user_input")
+    replay = ReplayEnvelope.create(
+        session_id=session_id,
+        cache_epoch=0,
+        history_version=0,
+        model_profile="model",
+        provider_family="openai-compatible",
+        request_mode="chat-completions",
+        instructions=[],
+        tools=[],
+        items=[first],
+        item_provenance=[
+            {
+                "source_event_ids": [first_event.event_id],
+                "artifact_refs": [],
+                "checkpoint_id": None,
+            }
+        ],
+    )
+    ledger.append_message(tail, source="assistant_response")
+    return store.save(
+        messages=[first],
+        model="model",
+        session_id=session_id,
+        history_events=list(ledger.events),
+        replay_envelope=replay,
+    )
+
+
+def _save_session_with_optional_records(
+    store: SessionStore,
+) -> tuple[str, RequestEnvelope, CompactionCheckpoint]:
+    request_record = _request_envelopes(1)[0]
+    checkpoint = CompactionCheckpoint.create(
+        trigger="quality_wall",
+        strategy=["summarize"],
+        source_history_version=1,
+        replacement_history=[{"role": "user", "content": "safe replay"}],
+        tokens_before=100,
+        tokens_after=50,
+        preserved_rounds=1,
+    )
+    session_id = store.save(
+        messages=[{"role": "user", "content": "safe replay"}],
+        model="model",
+        request_envelopes=[request_record],
+        checkpoints=[checkpoint],
+    )
+    return session_id, request_record, checkpoint
+
+
 def _rehash_replay(payload: dict) -> None:
     stable = {
         key: payload[key]
@@ -1091,35 +1152,11 @@ def test_load_recovers_messages_committed_after_replay_snapshot(
 ) -> None:
     progress = []
     store = SessionStore(tmp_path, progress.append)
-    ledger = HistoryLedger()
-    first = {"role": "user", "content": "persisted snapshot"}
-    second = {"role": "assistant", "content": "durable ledger tail"}
-    first_event = ledger.append_message(first, source="user_input")
-    replay = ReplayEnvelope.create(
+    _save_session_with_replay_tail(
+        store,
         session_id="session-tail",
-        cache_epoch=0,
-        history_version=0,
-        model_profile="model",
-        provider_family="openai-compatible",
-        request_mode="chat-completions",
-        instructions=[],
-        tools=[],
-        items=[first],
-        item_provenance=[
-            {
-                "source_event_ids": [first_event.event_id],
-                "artifact_refs": [],
-                "checkpoint_id": None,
-            }
-        ],
-    )
-    ledger.append_message(second, source="assistant_response")
-    store.save(
-        messages=[first],
-        model="model",
-        session_id="session-tail",
-        history_events=list(ledger.events),
-        replay_envelope=replay,
+        persisted_content="persisted snapshot",
+        tail_content="durable ledger tail",
     )
     manifest_path = tmp_path / "session-tail" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1164,35 +1201,11 @@ def test_invalid_or_ahead_last_event_sequence_blocks_uncertain_tail(
     expected_error_type: str,
 ) -> None:
     store = SessionStore(tmp_path)
-    ledger = HistoryLedger()
-    first = {"role": "user", "content": "authoritative replay"}
-    tail = {"role": "assistant", "content": "uncertain ledger tail"}
-    first_event = ledger.append_message(first, source="user_input")
-    replay = ReplayEnvelope.create(
+    session_id = _save_session_with_replay_tail(
+        store,
         session_id="session-last-seq",
-        cache_epoch=0,
-        history_version=0,
-        model_profile="model",
-        provider_family="openai-compatible",
-        request_mode="chat-completions",
-        instructions=[],
-        tools=[],
-        items=[first],
-        item_provenance=[
-            {
-                "source_event_ids": [first_event.event_id],
-                "artifact_refs": [],
-                "checkpoint_id": None,
-            }
-        ],
-    )
-    ledger.append_message(tail, source="assistant_response")
-    session_id = store.save(
-        messages=[first],
-        model="model",
-        session_id="session-last-seq",
-        history_events=list(ledger.events),
-        replay_envelope=replay,
+        persisted_content="authoritative replay",
+        tail_content="uncertain ledger tail",
     )
     manifest_path = tmp_path / session_id / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1218,35 +1231,11 @@ def test_history_issue_keeps_authoritative_replay_and_does_not_apply_tail(
     tmp_path: Path,
 ) -> None:
     store = SessionStore(tmp_path)
-    ledger = HistoryLedger()
-    first = {"role": "user", "content": "authoritative replay"}
-    tail = {"role": "assistant", "content": "uncertain ledger tail"}
-    first_event = ledger.append_message(first, source="user_input")
-    replay = ReplayEnvelope.create(
+    session_id = _save_session_with_replay_tail(
+        store,
         session_id="session-degraded-tail",
-        cache_epoch=0,
-        history_version=0,
-        model_profile="model",
-        provider_family="openai-compatible",
-        request_mode="chat-completions",
-        instructions=[],
-        tools=[],
-        items=[first],
-        item_provenance=[
-            {
-                "source_event_ids": [first_event.event_id],
-                "artifact_refs": [],
-                "checkpoint_id": None,
-            }
-        ],
-    )
-    ledger.append_message(tail, source="assistant_response")
-    session_id = store.save(
-        messages=[first],
-        model="model",
-        session_id="session-degraded-tail",
-        history_events=list(ledger.events),
-        replay_envelope=replay,
+        persisted_content="authoritative replay",
+        tail_content="uncertain ledger tail",
     )
     with (tmp_path / session_id / "events.jsonl").open("a", encoding="utf-8") as stream:
         stream.write("{}\n")
@@ -2724,22 +2713,7 @@ def test_optional_record_corruption_restores_with_agent_visible_facts(
     tmp_path: Path,
 ) -> None:
     store = SessionStore(tmp_path)
-    request_record = _request_envelopes(1)[0]
-    checkpoint = CompactionCheckpoint.create(
-        trigger="quality_wall",
-        strategy=["summarize"],
-        source_history_version=1,
-        replacement_history=[{"role": "user", "content": "safe replay"}],
-        tokens_before=100,
-        tokens_after=50,
-        preserved_rounds=1,
-    )
-    session_id = store.save(
-        messages=[{"role": "user", "content": "safe replay"}],
-        model="model",
-        request_envelopes=[request_record],
-        checkpoints=[checkpoint],
-    )
+    session_id, request_record, checkpoint = _save_session_with_optional_records(store)
     sentinel = "optional-record-content-must-not-leak"
     (
         tmp_path / session_id / "requests" / f"{request_record.request_id}.json"
@@ -2786,22 +2760,7 @@ def test_optional_artifact_symlinks_are_dropped_with_visible_issues(
 ) -> None:
     sessions_dir = tmp_path / "sessions"
     store = SessionStore(sessions_dir)
-    request = _request_envelopes(1)[0]
-    checkpoint = CompactionCheckpoint.create(
-        trigger="quality_wall",
-        strategy=["summarize"],
-        source_history_version=1,
-        replacement_history=[{"role": "user", "content": "safe replay"}],
-        tokens_before=100,
-        tokens_after=50,
-        preserved_rounds=1,
-    )
-    session_id = store.save(
-        messages=[{"role": "user", "content": "safe replay"}],
-        model="model",
-        request_envelopes=[request],
-        checkpoints=[checkpoint],
-    )
+    session_id, request, checkpoint = _save_session_with_optional_records(store)
     request_path = sessions_dir / session_id / "requests" / f"{request.request_id}.json"
     checkpoint_path = (
         sessions_dir / session_id / "checkpoints" / f"{checkpoint.id}.json"
@@ -2826,22 +2785,7 @@ def test_optional_artifact_symlinks_are_dropped_with_visible_issues(
 
 def test_optional_record_ids_and_semantics_are_validated(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
-    request_record = _request_envelopes(1)[0]
-    checkpoint = CompactionCheckpoint.create(
-        trigger="quality_wall",
-        strategy=["summarize"],
-        source_history_version=1,
-        replacement_history=[{"role": "user", "content": "safe replay"}],
-        tokens_before=100,
-        tokens_after=50,
-        preserved_rounds=1,
-    )
-    session_id = store.save(
-        messages=[{"role": "user", "content": "safe replay"}],
-        model="model",
-        request_envelopes=[request_record],
-        checkpoints=[checkpoint],
-    )
+    session_id, request_record, checkpoint = _save_session_with_optional_records(store)
     request_path = (
         tmp_path / session_id / "requests" / f"{request_record.request_id}.json"
     )

@@ -166,7 +166,7 @@ class _ProbeTool(Tool):
 
 
 def _outcome_tool(
-    outcome: ToolOutcome,
+    outcome: object,
     *,
     effect_class: str | None = None,
 ):
@@ -1141,70 +1141,17 @@ def test_tool_type_error_remains_execution_failure_without_raw_exception_text() 
     assert secret not in repr(agent.events)
 
 
-def test_invalid_return_projection_is_internal_and_not_safe_to_retry() -> None:
-    calls = SimpleNamespace(count=0)
-
-    def invalid_result(**kwargs):  # noqa: ARG001
-        calls.count += 1
-        return object()
-
-    tool = SimpleNamespace(
-        name="effect_tool",
-        execute=invalid_result,
-        preflight_validate=lambda arguments, **kwargs: None,
-        schema=lambda: {"type": "function", "function": {"name": "effect_tool"}},
-    )
-    agent = _AgentStub(tool)
-
-    result = ToolExecutor(agent).execute(
-        ToolCall(id="result-projection-failed", name="effect_tool", arguments={})
-    )
-
-    outcome = agent.events[-1].tool_outcome
-    assert calls.count == 1
-    assert outcome.status is ToolOutcomeStatus.FAILED
-    assert outcome.error_kind is ToolErrorKind.INTERNAL
-    assert outcome.metadata == {
-        "failure_phase": "result_protocol",
-        "error_type": "InvalidToolOutcomeProtocol",
-        "effect_state": "unknown",
-        "completion_state": "uncertain",
-        "retry_safety": "do_not_retry_automatically",
-    }
-    assert "phase=result_protocol" in result
-    assert "effect_state=unknown" in result
-    assert "Do not retry solely" in result
-
-
-def test_invalid_structured_content_is_a_safe_protocol_failure() -> None:
-    tool, calls = _outcome_tool(
-        ToolOutcome(status=ToolOutcomeStatus.SUCCEEDED, content=object())
-    )
-    agent = _AgentStub(tool)
-
-    result = ToolExecutor(agent).execute(
-        ToolCall(id="invalid-structured-projection", name="effect_tool", arguments={})
-    )
-
-    outcome = agent.events[-1].tool_outcome
-    assert calls.count == 1
-    assert outcome.status is ToolOutcomeStatus.FAILED
-    assert outcome.error_kind is ToolErrorKind.INTERNAL
-    assert outcome.metadata == {
-        "failure_phase": "result_protocol",
-        "error_type": "InvalidToolOutcomeProtocol",
-        "effect_state": "unknown",
-        "completion_state": "uncertain",
-        "retry_safety": "do_not_retry_automatically",
-    }
-    assert "phase=result_protocol" in result
-    assert "effect_state=unknown" in result
-    assert "Do not retry solely" in result
-
-
 @pytest.mark.parametrize(
     "invalid_outcome",
     [
+        pytest.param(
+            object(),
+            id="return-type",
+        ),
+        pytest.param(
+            ToolOutcome(status=ToolOutcomeStatus.SUCCEEDED, content=object()),
+            id="structured-content",
+        ),
         pytest.param(
             ToolOutcome(status="unknown", content="unsafe"),
             id="status",
@@ -1349,7 +1296,7 @@ def test_invalid_structured_content_is_a_safe_protocol_failure() -> None:
     ],
 )
 def test_malformed_structured_outcome_is_never_authoritative(
-    invalid_outcome: ToolOutcome,
+    invalid_outcome: object,
 ) -> None:
     secret = "unsafe"
     tool, calls = _outcome_tool(invalid_outcome)
@@ -1371,6 +1318,8 @@ def test_malformed_structured_outcome_is_never_authoritative(
         "retry_safety": "do_not_retry_automatically",
     }
     assert "phase=result_protocol" in result
+    assert "effect_state=unknown" in result
+    assert "Do not retry solely" in result
     assert secret not in result
     assert secret not in repr(agent.events)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from contextlib import contextmanager
 from hashlib import sha256
 from http import HTTPStatus
 import shutil
@@ -77,6 +78,39 @@ def _json_request(
     with _URLOPEN(req, timeout=5) as resp:
         body = resp.read().decode("utf-8")
         return resp.status, json.loads(body) if body else {}
+
+
+@contextmanager
+def _registered_stream_chat(stream_chat_handler, *, prompt: str):
+    relay = RelayServer()
+    relay.start()
+    service = None
+    try:
+        service = RemoteRelayHTTPService(
+            relay_server=relay,
+            bind=f"127.0.0.1:{_free_port()}",
+            stream_chat_handler=stream_chat_handler,
+        )
+        service.start()
+        _, register_body = _json_request(
+            "POST",
+            f"{service.base_url}/remote/register",
+            {
+                "bootstrap_token": relay.issue_bootstrap_token(ttl_sec=60),
+                "cwd": "/tmp/peer",
+            },
+        )
+        peer_token = register_body["payload"]["peer_token"]
+        _, start_body = _json_request(
+            "POST",
+            f"{service.base_url}/remote/chat/start",
+            {"peer_token": peer_token, "prompt": prompt},
+        )
+        yield relay, service, peer_token, start_body["chat_id"]
+    finally:
+        if service is not None:
+            service.stop()
+        relay.stop()
 
 
 def _text_request(url: str, headers: dict[str, str] | None = None) -> tuple[int, str]:
@@ -817,41 +851,16 @@ class TestRemoteRelayHTTPService:
             relay.stop()
 
     def test_disconnect_aborts_active_stream_chat_session(self) -> None:
-        relay = RelayServer()
-        relay.start()
-        port = _free_port()
-
         def stream_chat_handler(_peer_id: str, _prompt: str, session) -> None:
             # Wait long enough so test can force disconnect first.
             session.wait_approval("hold", timeout_sec=2)
 
-        service = RemoteRelayHTTPService(
-            relay_server=relay,
-            bind=f"127.0.0.1:{port}",
-            stream_chat_handler=stream_chat_handler,
-        )
-        service.start()
-        try:
-            _, register_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/register",
-                {
-                    "bootstrap_token": relay.issue_bootstrap_token(ttl_sec=60),
-                    "cwd": "/tmp/peer",
-                },
-            )
-            peer_token = register_body["payload"]["peer_token"]
-
-            _, start_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/chat/start",
-                {
-                    "peer_token": peer_token,
-                    "prompt": "long-run",
-                },
-            )
-            chat_id = start_body["chat_id"]
-
+        with _registered_stream_chat(stream_chat_handler, prompt="long-run") as (
+            _relay,
+            service,
+            peer_token,
+            chat_id,
+        ):
             status, _ = _json_request(
                 "POST",
                 f"{service.base_url}/remote/disconnect",
@@ -873,14 +882,8 @@ class TestRemoteRelayHTTPService:
             event_types = [event["type"] for event in stream_body["events"]]
             assert "chat_start" in event_types
             assert "error" in event_types
-        finally:
-            service.stop()
-            relay.stop()
 
     def test_chat_cancel_invokes_runtime_callback_and_resolves_waiters(self) -> None:
-        relay = RelayServer()
-        relay.start()
-        port = _free_port()
         cancelled = threading.Event()
 
         def stream_chat_handler(_peer_id: str, _prompt: str, session) -> None:
@@ -888,28 +891,12 @@ class TestRemoteRelayHTTPService:
             session.register_interaction("hold")
             session.wait_interaction("hold", timeout_sec=3)
 
-        service = RemoteRelayHTTPService(
-            relay_server=relay,
-            bind=f"127.0.0.1:{port}",
-            stream_chat_handler=stream_chat_handler,
-        )
-        service.start()
-        try:
-            _, register_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/register",
-                {
-                    "bootstrap_token": relay.issue_bootstrap_token(ttl_sec=60),
-                    "cwd": "/tmp/peer",
-                },
-            )
-            peer_token = register_body["payload"]["peer_token"]
-            _, start_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/chat/start",
-                {"peer_token": peer_token, "prompt": "cancel me"},
-            )
-            chat_id = start_body["chat_id"]
+        with _registered_stream_chat(stream_chat_handler, prompt="cancel me") as (
+            _relay,
+            service,
+            peer_token,
+            chat_id,
+        ):
             deadline = time.time() + 2
             while time.time() < deadline:
                 session = service._get_chat_session(chat_id)
@@ -946,15 +933,8 @@ class TestRemoteRelayHTTPService:
                 )
                 cursor = stream_body["next_cursor"]
             assert stream_body["done"] is True
-        finally:
-            service.stop()
-            relay.stop()
 
     def test_approval_reply_routes_to_matching_chat_session_only(self) -> None:
-        relay = RelayServer()
-        relay.start()
-        port = _free_port()
-
         def stream_chat_handler(_peer_id: str, _prompt: str, session) -> None:
             approval_id = "approval-1"
             session.register_approval(approval_id)
@@ -973,30 +953,12 @@ class TestRemoteRelayHTTPService:
                 {"approval_id": approval_id, "decision": decision, "reason": reason},
             )
 
-        service = RemoteRelayHTTPService(
-            relay_server=relay,
-            bind=f"127.0.0.1:{port}",
-            stream_chat_handler=stream_chat_handler,
-        )
-        service.start()
-        try:
-            _, register_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/register",
-                {
-                    "bootstrap_token": relay.issue_bootstrap_token(ttl_sec=60),
-                    "cwd": "/tmp/peer",
-                },
-            )
-            peer_token = register_body["payload"]["peer_token"]
-
-            _, start_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/chat/start",
-                {"peer_token": peer_token, "prompt": "approve me"},
-            )
-            chat_id = start_body["chat_id"]
-
+        with _registered_stream_chat(stream_chat_handler, prompt="approve me") as (
+            _relay,
+            service,
+            peer_token,
+            chat_id,
+        ):
             _, stream_body = _json_request(
                 "POST",
                 f"{service.base_url}/remote/chat/stream",
@@ -1089,15 +1051,8 @@ class TestRemoteRelayHTTPService:
                 assert exc.code == 404
                 body = json.loads(exc.read().decode("utf-8"))
                 assert body["error"] == "approval_not_found"
-        finally:
-            service.stop()
-            relay.stop()
 
     def test_generic_interaction_reply_routes_opaque_value(self) -> None:
-        relay = RelayServer()
-        relay.start()
-        port = _free_port()
-
         def stream_chat_handler(_peer_id: str, _prompt: str, session) -> None:
             session.register_interaction("request-1")
             session.append_event(
@@ -1117,33 +1072,18 @@ class TestRemoteRelayHTTPService:
                 {"value": value, "cancelled": cancelled, "reason": reason},
             )
 
-        service = RemoteRelayHTTPService(
-            relay_server=relay,
-            bind=f"127.0.0.1:{port}",
-            stream_chat_handler=stream_chat_handler,
-        )
-        service.start()
-        try:
-            _, register_body = _json_request(
-                "POST",
-                f"{service.base_url}/remote/register",
-                {
-                    "bootstrap_token": relay.issue_bootstrap_token(ttl_sec=60),
-                    "cwd": "/tmp/peer",
-                },
-            )
-            peer_token = register_body["payload"]["peer_token"]
-            _, start = _json_request(
-                "POST",
-                f"{service.base_url}/remote/chat/start",
-                {"peer_token": peer_token, "prompt": "choose"},
-            )
+        with _registered_stream_chat(stream_chat_handler, prompt="choose") as (
+            _relay,
+            service,
+            peer_token,
+            chat_id,
+        ):
             _, first = _json_request(
                 "POST",
                 f"{service.base_url}/remote/chat/stream",
                 {
                     "peer_token": peer_token,
-                    "chat_id": start["chat_id"],
+                    "chat_id": chat_id,
                     "cursor": 0,
                     "timeout_sec": 1,
                 },
@@ -1159,7 +1099,7 @@ class TestRemoteRelayHTTPService:
                 f"{service.base_url}/remote/interaction/reply",
                 {
                     "peer_token": peer_token,
-                    "chat_id": start["chat_id"],
+                    "chat_id": chat_id,
                     "request_id": interaction["payload"]["request_id"],
                     "value": "b",
                     "cancelled": False,
@@ -1173,7 +1113,7 @@ class TestRemoteRelayHTTPService:
                 f"{service.base_url}/remote/chat/stream",
                 {
                     "peer_token": peer_token,
-                    "chat_id": start["chat_id"],
+                    "chat_id": chat_id,
                     "cursor": first["next_cursor"],
                     "timeout_sec": 1,
                 },
@@ -1184,9 +1124,6 @@ class TestRemoteRelayHTTPService:
                 if event["type"] == "interaction_resolved"
             )
             assert event["payload"]["value"] == "b"
-        finally:
-            service.stop()
-            relay.stop()
 
     def test_default_artifact_provider_prefers_prebuilt_binary(
         self, tmp_path: Path
