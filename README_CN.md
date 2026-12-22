@@ -271,6 +271,8 @@ rcoder job result task-001
 
 可用 `--token-budget`、`--max-seconds` 限制累计资源，用 JSON `--spec` 声明检查命令和必需成果。等待提问或审批时状态为 `waiting_input`，通过 `job answer` 回答；不会在无人值守模式下读取终端输入。结果保存最终回复、目标状态、用量、验证结果与错误。完整契约与边界见 [无人值守任务说明](docs/unattended-jobs.md)。
 
+对于面向外部 Agent / CI 的非交互委派与并行工作流，可直接使用 `rcoder exec` / `rcoder review`（支持 `read-only`、`workspace-auto`、`--worktree` 并行隔离与 `changes.patch` 校验导出）；仓库随附通用 Agent Skill [skills/rcoder-worker/SKILL.md](skills/rcoder-worker/SKILL.md)，可直接复制或软链到 Antigravity / Claude Code / Codex 的 skills 目录使用。
+
 ## 开发检查
 
 ```bash
