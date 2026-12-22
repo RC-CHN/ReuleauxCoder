@@ -84,6 +84,23 @@ class BrokeredWorkerTool(Tool):
         self._agent = agent
 
 
+def _worker_result_from_payload(
+    payload: dict[str, Any], *, status: str, summary: str
+) -> WorkerExecutionResult:
+    guidance_request_id = payload.get("guidance_request_id")
+    return WorkerExecutionResult(
+        status=status,
+        summary=summary,
+        messages=list(payload.get("messages") or []),
+        prompt_tokens=int(payload.get("prompt_tokens") or 0),
+        completion_tokens=int(payload.get("completion_tokens") or 0),
+        tool_calls=int(payload.get("tool_calls") or 0),
+        guidance_request_id=str(guidance_request_id) if guidance_request_id else None,
+        model_calls=int(payload.get("model_calls") or 0),
+        partial=bool(payload.get("partial", False)),
+    )
+
+
 class WorkerIPCClient:
     """Serialize worker sends and demultiplex parent responses/directives."""
 
@@ -680,22 +697,10 @@ def run_isolated_worker(
                     )
                     process_cancel.set()
                     break
-                checkpoint = WorkerExecutionResult(
+                checkpoint = _worker_result_from_payload(
+                    envelope.payload,
                     status="blocked",
                     summary="Subagent parked awaiting guidance.",
-                    messages=list(envelope.payload.get("messages") or []),
-                    prompt_tokens=int(envelope.payload.get("prompt_tokens") or 0),
-                    completion_tokens=int(
-                        envelope.payload.get("completion_tokens") or 0
-                    ),
-                    tool_calls=int(envelope.payload.get("tool_calls") or 0),
-                    guidance_request_id=(
-                        str(envelope.payload.get("guidance_request_id"))
-                        if envelope.payload.get("guidance_request_id")
-                        else None
-                    ),
-                    model_calls=int(envelope.payload.get("model_calls") or 0),
-                    partial=bool(envelope.payload.get("partial", False)),
                 )
                 for directive in inflight_directives.values():
                     checkpoint.messages.append(
@@ -734,22 +739,10 @@ def run_isolated_worker(
                     break
                 send("park_ack", {"checkpoint_id": checkpoint_id})
             elif envelope.type == "terminal":
-                terminal = WorkerExecutionResult(
+                terminal = _worker_result_from_payload(
+                    envelope.payload,
                     status=str(envelope.payload.get("status") or "failed"),
                     summary=str(envelope.payload.get("summary") or ""),
-                    messages=list(envelope.payload.get("messages") or []),
-                    prompt_tokens=int(envelope.payload.get("prompt_tokens") or 0),
-                    completion_tokens=int(
-                        envelope.payload.get("completion_tokens") or 0
-                    ),
-                    tool_calls=int(envelope.payload.get("tool_calls") or 0),
-                    guidance_request_id=(
-                        str(envelope.payload.get("guidance_request_id"))
-                        if envelope.payload.get("guidance_request_id")
-                        else None
-                    ),
-                    model_calls=int(envelope.payload.get("model_calls") or 0),
-                    partial=bool(envelope.payload.get("partial", False)),
                 )
                 if terminal.status == "blocked" and checkpoint is not None:
                     terminal.messages = checkpoint.messages

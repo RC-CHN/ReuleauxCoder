@@ -436,11 +436,17 @@ class LocalProcessPort:
             reader.start()
 
     @staticmethod
-    def _read_pipe(entry: _LocalProcessEntry, pipe, stream: str) -> None:
+    def _drain_stream(
+        entry: _LocalProcessEntry,
+        stream: str,
+        read_chunk,
+        *,
+        on_close=None,
+    ) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
         try:
             while True:
-                data = pipe.read(8192)
+                data = read_chunk()
                 if not data:
                     break
                 text, replaced = _replace_surrogate_bytes(
@@ -465,49 +471,37 @@ class LocalProcessPort:
         except (OSError, ValueError):
             pass
         finally:
-            try:
-                pipe.close()
-            except (OSError, ValueError):
-                pass
+            if on_close is not None:
+                try:
+                    on_close()
+                except (OSError, ValueError):
+                    pass
 
-    @staticmethod
+    @classmethod
+    def _read_pipe(cls, entry: _LocalProcessEntry, pipe, stream: str) -> None:
+        cls._drain_stream(
+            entry,
+            stream,
+            lambda: pipe.read(8192),
+            on_close=pipe.close,
+        )
+
+    @classmethod
     def _read_pty(
+        cls,
         entry: _LocalProcessEntry,
         transport: _PtyTransport,
         stream: str,
     ) -> None:
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="surrogateescape")
-        try:
-            while True:
-                try:
-                    data = transport.read(8192)
-                except OSError as error:
-                    if error.errno in {errno.EIO, errno.EBADF}:
-                        break
-                    raise
-                if not data:
-                    break
-                text, replaced = _replace_surrogate_bytes(
-                    decoder.decode(data, final=False)
-                )
-                entry.append(
-                    stream,
-                    text,
-                    len(data),
-                    decode_replaced=replaced,
-                )
-            tail, replaced = _replace_surrogate_bytes(
-                decoder.decode(b"", final=True)
-            )
-            if tail:
-                entry.append(
-                    stream,
-                    tail,
-                    0,
-                    decode_replaced=replaced,
-                )
-        except OSError:
-            pass
+        def _read_chunk() -> bytes:
+            try:
+                return transport.read(8192)
+            except OSError as error:
+                if error.errno in {errno.EIO, errno.EBADF}:
+                    return b""
+                raise
+
+        cls._drain_stream(entry, stream, _read_chunk)
 
     def _watch_deadline(self, entry: _LocalProcessEntry) -> None:
         if entry.done.wait(entry.runtime_timeout):

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from reuleauxcoder.extensions.lsp.client import (
-    LspClientError,
     LspFailureFacts,
     LspRequestCancelled,
     LspRequestTimedOut,
@@ -241,29 +240,18 @@ class LspTool(_BoundLspTool):
             return _lsp_failure(f"Unknown operation: {operation}")
 
         # 6. Send request through worker thread
-        try:
-            raw = manager.send_request_sync(
+        raw, failure = _call_lsp(
+            lambda: manager.send_request_sync(
                 path,
                 method,
                 params,
                 cancellation=self.current_cancellation_signal(),
-            )
-        except LspRequestCancelled as e:
-            return _lsp_failure(
-                "LSP request cancelled; " + _safe_failure_message("request", e),
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspRequestTimedOut as e:
-            return _lsp_failure(
-                "LSP request timed out; " + _safe_failure_message("request", e),
-                status=ToolOutcomeStatus.TIMED_OUT,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspClientError as e:
-            return _lsp_failure(_safe_failure_message("request", e))
-        except Exception as e:
-            return _lsp_failure(_safe_failure_message("request", e))
+            ),
+            label="LSP request",
+            phase="request",
+        )
+        if failure is not None:
+            return failure
 
         # 7. Format result
         try:
@@ -300,7 +288,8 @@ class LspTool(_BoundLspTool):
         manager = self.lsp_manager
         assert manager is not None
         cancellation = self.current_cancellation_signal()
-        try:
+
+        def _run() -> ToolOutcome:
             if operation == "workspaceSymbol":
                 raw = manager.send_request_sync(
                     path,
@@ -327,7 +316,9 @@ class LspTool(_BoundLspTool):
                     )
                 items = items[:5]
                 rendered: list[str] = []
-                for selected in ("incoming", "outgoing") if direction == "both" else (direction,):
+                for selected in (
+                    ("incoming", "outgoing") if direction == "both" else (direction,)
+                ):
                     calls: list[tuple[dict[str, Any], Any]] = []
                     for item in items:
                         raw = manager.send_request_sync(
@@ -360,9 +351,7 @@ class LspTool(_BoundLspTool):
                     },
                     cancellation=cancellation,
                 )
-                batches.append(
-                    (f"{item_path}:{item_line}:{item_character}", raw)
-                )
+                batches.append((f"{item_path}:{item_line}:{item_character}", raw))
             return _lsp_success(
                 operation,
                 format_reference_batches(
@@ -371,22 +360,9 @@ class LspTool(_BoundLspTool):
                     context_lines=max(0, min(3, int(context_lines))),
                 ),
             )
-        except LspRequestCancelled as error:
-            return _lsp_failure(
-                "LSP request cancelled; " + _safe_failure_message("request", error),
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspRequestTimedOut as error:
-            return _lsp_failure(
-                "LSP request timed out; " + _safe_failure_message("request", error),
-                status=ToolOutcomeStatus.TIMED_OUT,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except (LspClientError, OSError, ValueError) as error:
-            return _lsp_failure(_safe_failure_message("request", error))
-        except Exception as error:
-            return _lsp_failure(_safe_failure_message("request", error))
+
+        outcome, failure = _call_lsp(_run, label="LSP request", phase="request")
+        return failure if failure is not None else outcome
 
 
 class LspStatusTool(_BoundLspTool):
@@ -493,29 +469,17 @@ class LspDiagnosticsTool(_BoundLspTool):
         if manager is None:
             return _lsp_failure("LSP infrastructure is not available")
 
-        try:
-            outcome = manager.request_diagnostics_sync(
+        outcome, failure = _call_lsp(
+            lambda: manager.request_diagnostics_sync(
                 path,
                 cancellation=self.current_cancellation_signal(),
-            )
-        except LspRequestCancelled as error:
-            return _lsp_failure(
-                "LSP diagnostics request cancelled; "
-                + _safe_failure_message("diagnostics_wait", error),
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspRequestTimedOut as error:
-            return _lsp_failure(
-                "LSP diagnostics request timed out; "
-                + _safe_failure_message("diagnostics_wait", error),
-                status=ToolOutcomeStatus.TIMED_OUT,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspClientError as error:
-            return _lsp_failure(_safe_failure_message("diagnostics", error))
-        except Exception as error:
-            return _lsp_failure(_safe_failure_message("diagnostics", error))
+            ),
+            label="LSP diagnostics request",
+            phase="diagnostics",
+            cancel_phase="diagnostics_wait",
+        )
+        if failure is not None:
+            return failure
 
         try:
             result = _diagnostic_tool_outcome(outcome)
@@ -562,27 +526,17 @@ class LspRestartTool(_BoundLspTool):
         manager = self.lsp_manager
         if manager is None:
             return _lsp_restart_failure("LSP infrastructure is not available")
-        try:
-            result = manager.restart_transport_sync(
+        result, failure = _call_lsp(
+            lambda: manager.restart_transport_sync(
                 path,
                 cancellation=self.current_cancellation_signal(),
-            )
-        except LspRequestCancelled as error:
-            return _lsp_restart_failure(
-                "LSP restart cancelled; " + _safe_failure_message("restart", error),
-                status=ToolOutcomeStatus.CANCELLED,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspRequestTimedOut as error:
-            return _lsp_restart_failure(
-                "LSP restart timed out; " + _safe_failure_message("restart", error),
-                status=ToolOutcomeStatus.TIMED_OUT,
-                error_kind=ToolErrorKind.INTERRUPTED,
-            )
-        except LspClientError as error:
-            return _lsp_restart_failure(_safe_failure_message("restart", error))
-        except Exception as error:
-            return _lsp_restart_failure(_safe_failure_message("restart", error))
+            ),
+            label="LSP restart",
+            phase="restart",
+            build_failure=_lsp_restart_failure,
+        )
+        if failure is not None:
+            return failure
         return _lsp_restart_success(result)
 
 
@@ -707,6 +661,33 @@ def _lsp_failure(
         error_kind=error_kind,
         metadata={"effect_class": "read"},
     )
+
+
+def _call_lsp(
+    call,
+    *,
+    label: str,
+    phase: str,
+    cancel_phase: str | None = None,
+    build_failure=_lsp_failure,
+) -> tuple[Any, ToolOutcome | None]:
+    wait_phase = cancel_phase or phase
+    try:
+        return call(), None
+    except LspRequestCancelled as error:
+        return None, build_failure(
+            f"{label} cancelled; " + _safe_failure_message(wait_phase, error),
+            status=ToolOutcomeStatus.CANCELLED,
+            error_kind=ToolErrorKind.INTERRUPTED,
+        )
+    except LspRequestTimedOut as error:
+        return None, build_failure(
+            f"{label} timed out; " + _safe_failure_message(wait_phase, error),
+            status=ToolOutcomeStatus.TIMED_OUT,
+            error_kind=ToolErrorKind.INTERRUPTED,
+        )
+    except Exception as error:
+        return None, build_failure(_safe_failure_message(phase, error))
 
 
 def _safe_failure_message(

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
 from reuleauxcoder.domain.agent.tool_outcome import (
     ToolErrorKind,
     ToolOutcome,
     ToolOutcomeStatus,
 )
+from reuleauxcoder.domain.approval_subjects import canonical_workspace_subject
 from reuleauxcoder.domain.workspace import (
     WorkspaceError,
     WorkspaceErrorCode,
@@ -16,6 +19,16 @@ from reuleauxcoder.domain.workspace import (
     WorkspaceMutationVerification,
     WorkspaceRevision,
 )
+
+
+def single_file_approval_subjects(
+    workspace, arguments: Mapping[str, Any]
+) -> tuple[str, ...]:
+    file_path = arguments.get("file_path")
+    if not isinstance(file_path, str):
+        return ()
+    subject = canonical_workspace_subject(workspace, file_path)
+    return (subject,) if subject is not None else ()
 
 
 def current_expected_revision(backend) -> WorkspaceRevision | None:

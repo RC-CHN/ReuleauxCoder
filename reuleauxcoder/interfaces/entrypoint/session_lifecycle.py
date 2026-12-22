@@ -167,6 +167,56 @@ def _restore_session(options, dependencies, config, agent, ui_bus, progress, res
             diagnostic_phase="restore_observer",
             diagnostic_ref="progress_binding",
         )
+    def _finalize_loaded_session(
+        loaded_session,
+        session_id: str,
+        *,
+        auto: bool,
+        saved_at: str = "",
+        preview: str = "",
+    ) -> None:
+        nonlocal current_session_id, session_exit_time, inventory_reported
+        apply_session_runtime_state(loaded_session, config, agent)
+        if auto:
+            _report_inventory_issues(inventory_issues, agent, ui_bus, progress)
+            inventory_reported = True
+        restore_degraded = _report_restore_issues(loaded_session, ui_bus, progress)
+        discarded_steering = _take_recovered_steering_discard_count(agent)
+        if discarded_steering:
+            report_ui(
+                ui_bus.warning,
+                f"{discarded_steering} queued steering message(s) from the "
+                "interrupted session were not sent and have been discarded.",
+                kind=UIEventKind.SESSION,
+            )
+        agent.session_fingerprint = loaded_session.fingerprint
+        current_session_id = session_id
+        agent.current_session_id = current_session_id
+        session_exit_time = session_store.get_exit_time(loaded_session.messages)
+        if auto:
+            notice_fn = ui_bus.warning if restore_degraded else ui_bus.info
+            label = (
+                f"Auto-resumed latest session with degraded recovery: {session_id} ({saved_at})"
+                if restore_degraded
+                else f"Auto-resumed latest session: {session_id} ({saved_at})"
+            )
+        else:
+            notice_fn = ui_bus.warning if restore_degraded else ui_bus.success
+            label = (
+                f"Resumed session with degraded recovery: {session_id}"
+                if restore_degraded
+                else f"Resumed session: {session_id}"
+            )
+        report_ui(notice_fn, label, kind=UIEventKind.SESSION)
+        if preview:
+            report_ui(
+                ui_bus.info, f"  Preview: {preview}...", kind=UIEventKind.SESSION
+            )
+        report_progress(
+            f"Restored {len(loaded_session.messages)} message(s) and "
+            f"{len(loaded_session.history_events)} history event(s)."
+        )
+
     if options.resume_session_id:
         report_progress(f"Restoring requested session {options.resume_session_id}...")
         writer = reservations.enter_context(
@@ -180,38 +230,8 @@ def _restore_session(options, dependencies, config, agent, ui_bus, progress, res
                     f"Session '{options.resume_session_id}' belongs to fingerprint '{loaded.fingerprint}', current fingerprint is '{current_fingerprint}'.",
                     kind=UIEventKind.SESSION,
                 )
-            apply_session_runtime_state(loaded, config, agent)
-            restore_degraded = _report_restore_issues(
-                loaded,
-                ui_bus,
-                progress,
-            )
-            discarded_steering = _take_recovered_steering_discard_count(agent)
-            if discarded_steering:
-                report_ui(
-                    ui_bus.warning,
-                    f"{discarded_steering} queued steering message(s) from the "
-                    "interrupted session were not sent and have been discarded.",
-                    kind=UIEventKind.SESSION,
-                )
-            agent.session_fingerprint = loaded.fingerprint
-            current_session_id = options.resume_session_id
-            agent.current_session_id = current_session_id
-            session_exit_time = session_store.get_exit_time(loaded.messages)
-            restored_notice = ui_bus.warning if restore_degraded else ui_bus.success
-            report_ui(
-                restored_notice,
-                (
-                    "Resumed session with degraded recovery: "
-                    f"{options.resume_session_id}"
-                    if restore_degraded
-                    else f"Resumed session: {options.resume_session_id}"
-                ),
-                kind=UIEventKind.SESSION,
-            )
-            report_progress(
-                f"Restored {len(loaded.messages)} message(s) and "
-                f"{len(loaded.history_events)} history event(s)."
+            _finalize_loaded_session(
+                loaded, options.resume_session_id, auto=False
             )
         else:
             report_ui(
@@ -266,54 +286,12 @@ def _restore_session(options, dependencies, config, agent, ui_bus, progress, res
                     ref=issue.ref,
                 )
             if loaded:
-                apply_session_runtime_state(loaded, config, agent)
-                _report_inventory_issues(
-                    inventory_issues,
-                    agent,
-                    ui_bus,
-                    progress,
-                )
-                inventory_reported = True
-                restore_degraded = _report_restore_issues(
+                _finalize_loaded_session(
                     loaded,
-                    ui_bus,
-                    progress,
-                )
-                discarded_steering = _take_recovered_steering_discard_count(agent)
-                if discarded_steering:
-                    report_ui(
-                        ui_bus.warning,
-                        f"{discarded_steering} queued steering message(s) from the "
-                        "interrupted session were not sent and have been discarded.",
-                        kind=UIEventKind.SESSION,
-                    )
-                agent.session_fingerprint = loaded.fingerprint
-                current_session_id = latest.id
-                agent.current_session_id = current_session_id
-                session_exit_time = session_store.get_exit_time(loaded.messages)
-                restored_notice = ui_bus.warning if restore_degraded else ui_bus.info
-                report_ui(
-                    restored_notice,
-                    (
-                        "Auto-resumed latest session with degraded recovery: "
-                        f"{latest.id} ({latest.saved_at})"
-                        if restore_degraded
-                        else (
-                            f"Auto-resumed latest session: {latest.id} "
-                            f"({latest.saved_at})"
-                        )
-                    ),
-                    kind=UIEventKind.SESSION,
-                )
-                if latest.preview:
-                    report_ui(
-                        ui_bus.info,
-                        f"  Preview: {latest.preview}...",
-                        kind=UIEventKind.SESSION,
-                    )
-                report_progress(
-                    f"Restored {len(loaded.messages)} message(s) and "
-                    f"{len(loaded.history_events)} history event(s)."
+                    latest.id,
+                    auto=True,
+                    saved_at=latest.saved_at,
+                    preview=latest.preview or "",
                 )
         else:
             report_progress(

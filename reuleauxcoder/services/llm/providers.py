@@ -365,22 +365,22 @@ class _ResponsesStream(Iterator["_Chunk"]):
                 "response.output_text.delta",
                 "response.refusal.delta",
             }:
-                return self._delta_chunk(content=getattr(event, "delta"))
+                return _delta_chunk(content=getattr(event, "delta"))
             if event_type in {
                 "response.reasoning_summary_text.delta",
                 "response.reasoning_text.delta",
             }:
-                return self._delta_chunk(reasoning=getattr(event, "delta"))
+                return _delta_chunk(reasoning=getattr(event, "delta"))
             if event_type == "response.output_item.added":
                 item = getattr(event, "item")
                 if getattr(item, "type", None) == "function_call":
-                    return self._tool_chunk(
+                    return _tool_chunk(
                         int(getattr(event, "output_index")),
                         tool_id=str(getattr(item, "call_id")),
                         name=str(getattr(item, "name")),
                     )
             if event_type == "response.function_call_arguments.delta":
-                return self._tool_chunk(
+                return _tool_chunk(
                     int(getattr(event, "output_index")),
                     arguments=str(getattr(event, "delta")),
                 )
@@ -430,49 +430,49 @@ class _ResponsesStream(Iterator["_Chunk"]):
             raise ProviderProtocolError("openai-compatible", "response.completed")
         return value
 
-    @staticmethod
-    def _delta_chunk(
-        *,
-        content: str | None = None,
-        reasoning: str | None = None,
-    ) -> "_Chunk":
-        return _Chunk(
-            choices=(
-                _Choice(_Delta(content=content, reasoning_content=reasoning)),
-            )
-        )
-
-    @staticmethod
-    def _tool_chunk(
-        index: int,
-        *,
-        tool_id: str | None = None,
-        name: str | None = None,
-        arguments: str | None = None,
-    ) -> "_Chunk":
-        return _Chunk(
-            choices=(
-                _Choice(
-                    _Delta(
-                        tool_calls=(
-                            _ToolCallDelta(
-                                index=index,
-                                id=tool_id,
-                                function=_FunctionDelta(
-                                    name=name,
-                                    arguments=arguments,
-                                ),
-                            ),
-                        )
-                    )
-                ),
-            )
-        )
-
     def close(self) -> None:
         close = getattr(self._stream, "close", None)
         if callable(close):
             close()
+
+
+def _delta_chunk(
+    *,
+    content: str | None = None,
+    reasoning: str | None = None,
+) -> _Chunk:
+    return _Chunk(
+        choices=(
+            _Choice(_Delta(content=content, reasoning_content=reasoning)),
+        )
+    )
+
+
+def _tool_chunk(
+    index: int,
+    *,
+    tool_id: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+) -> _Chunk:
+    return _Chunk(
+        choices=(
+            _Choice(
+                _Delta(
+                    tool_calls=(
+                        _ToolCallDelta(
+                            index=index,
+                            id=tool_id,
+                            function=_FunctionDelta(
+                                name=name,
+                                arguments=arguments,
+                            ),
+                        ),
+                    )
+                )
+            ),
+        )
+    )
 
 
 class OpenAIResponsesProvider:
@@ -788,10 +788,10 @@ class _AnthropicStream(Iterator[_Chunk]):
             index = int(event.get("index") or 0)
             if block.get("type") == "text":
                 text = block.get("text")
-                return self._delta_chunk(content=text if isinstance(text, str) else None)
+                return _delta_chunk(content=text if isinstance(text, str) else None)
             if block.get("type") == "thinking":
                 text = block.get("thinking")
-                return self._delta_chunk(
+                return _delta_chunk(
                     reasoning=text if isinstance(text, str) else None
                 )
             if block.get("type") == "tool_use":
@@ -801,7 +801,7 @@ class _AnthropicStream(Iterator[_Chunk]):
                     if isinstance(tool_input, dict) and tool_input
                     else None
                 )
-                return self._tool_chunk(
+                return _tool_chunk(
                     index,
                     tool_id=str(block.get("id") or ""),
                     name=str(block.get("name") or ""),
@@ -813,15 +813,15 @@ class _AnthropicStream(Iterator[_Chunk]):
             index = int(event.get("index") or 0)
             if delta.get("type") == "text_delta":
                 text = delta.get("text")
-                return self._delta_chunk(content=text if isinstance(text, str) else None)
+                return _delta_chunk(content=text if isinstance(text, str) else None)
             if delta.get("type") == "thinking_delta":
                 text = delta.get("thinking")
-                return self._delta_chunk(
+                return _delta_chunk(
                     reasoning=text if isinstance(text, str) else None
                 )
             if delta.get("type") == "input_json_delta":
                 partial = delta.get("partial_json")
-                return self._tool_chunk(
+                return _tool_chunk(
                     index,
                     arguments=partial if isinstance(partial, str) else None,
                 )
@@ -833,45 +833,6 @@ class _AnthropicStream(Iterator[_Chunk]):
                 prompt_tokens=self._input_tokens,
                 completion_tokens=self._output_tokens,
                 cache_read_input_tokens=self._cache_read_input_tokens,
-            )
-        )
-
-    @staticmethod
-    def _delta_chunk(
-        *,
-        content: str | None = None,
-        reasoning: str | None = None,
-    ) -> _Chunk:
-        return _Chunk(
-            choices=(
-                _Choice(_Delta(content=content, reasoning_content=reasoning)),
-            )
-        )
-
-    @staticmethod
-    def _tool_chunk(
-        index: int,
-        *,
-        tool_id: str | None = None,
-        name: str | None = None,
-        arguments: str | None = None,
-    ) -> _Chunk:
-        return _Chunk(
-            choices=(
-                _Choice(
-                    _Delta(
-                        tool_calls=(
-                            _ToolCallDelta(
-                                index=index,
-                                id=tool_id,
-                                function=_FunctionDelta(
-                                    name=name,
-                                    arguments=arguments,
-                                ),
-                            ),
-                        )
-                    )
-                ),
             )
         )
 

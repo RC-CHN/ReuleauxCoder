@@ -11,10 +11,7 @@ from reuleauxcoder.domain.agent.tool_outcome import (
     ToolOutcomeStatus,
 )
 from reuleauxcoder.domain.diff import build_tool_diff
-from reuleauxcoder.domain.approval_subjects import (
-    canonical_workspace_subject,
-    file_approval_grant_scopes,
-)
+from reuleauxcoder.domain.approval_subjects import file_approval_grant_scopes
 from reuleauxcoder.domain.workspace import (
     WorkspaceError,
     WorkspaceErrorCode,
@@ -25,6 +22,7 @@ from reuleauxcoder.extensions.tools.base import Tool, backend_handler
 from reuleauxcoder.extensions.tools.builtin._workspace_mutation import (
     current_expected_revision,
     project_successful_mutation,
+    single_file_approval_subjects,
     workspace_mutation_failure,
 )
 
@@ -62,14 +60,7 @@ class EditFileTool(Tool):
     def approval_subjects(
         self, arguments: Mapping[str, Any]
     ) -> tuple[str, ...]:
-        file_path = arguments.get("file_path")
-        if not isinstance(file_path, str):
-            return ()
-        subject = canonical_workspace_subject(
-            self.backend.workspace,
-            file_path,
-        )
-        return (subject,) if subject is not None else ()
+        return single_file_approval_subjects(self.backend.workspace, arguments)
 
     def approval_grant_scopes(self, arguments, subjects):
         del arguments
