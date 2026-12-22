@@ -2,29 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 REMOTE_PROTOCOL_VERSION = 2
 REMOTE_PROTOCOL_MIN_VERSION = 1
 
 
+class _FlatMessage:
+    """Serialize a dataclass whose wire shape mirrors its fields."""
+
+    __slots__ = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {item.name: getattr(self, item.name) for item in fields(self)}
+
+
 @dataclass
-class RelayEnvelope:
+class RelayEnvelope(_FlatMessage):
     """Top-level message wrapper for all relay communications."""
 
     type: str
     request_id: str | None = None
     peer_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "type": self.type,
-            "request_id": self.request_id,
-            "peer_id": self.peer_id,
-            "payload": self.payload,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RelayEnvelope":
@@ -42,19 +43,11 @@ class RelayEnvelope:
 
 
 @dataclass(frozen=True, slots=True)
-class TerminalCapabilities:
+class TerminalCapabilities(_FlatMessage):
     width: int = 80
     color_level: str = "none"
     unicode: bool = True
     interactive: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "width": self.width,
-            "color_level": self.color_level,
-            "unicode": self.unicode,
-            "interactive": self.interactive,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> "TerminalCapabilities":
@@ -108,21 +101,12 @@ class RegisterRequest:
 
 
 @dataclass
-class RegisterResponse:
+class RegisterResponse(_FlatMessage):
     peer_id: str
     peer_token: str
     heartbeat_interval_sec: int = 10
     protocol_version: int = REMOTE_PROTOCOL_MIN_VERSION
     host_capabilities: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_id": self.peer_id,
-            "peer_token": self.peer_token,
-            "heartbeat_interval_sec": self.heartbeat_interval_sec,
-            "protocol_version": self.protocol_version,
-            "host_capabilities": self.host_capabilities,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RegisterResponse":
@@ -140,11 +124,8 @@ class RegisterResponse:
 
 
 @dataclass
-class RegisterRejected:
+class RegisterRejected(_FlatMessage):
     reason: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"reason": self.reason}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "RegisterRejected":
@@ -182,11 +163,8 @@ class Heartbeat:
 
 
 @dataclass(frozen=True, slots=True)
-class TokenRefreshRequest:
+class TokenRefreshRequest(_FlatMessage):
     peer_token: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"peer_token": self.peer_token}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TokenRefreshRequest":
@@ -194,19 +172,11 @@ class TokenRefreshRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class TokenRefreshResponse:
+class TokenRefreshResponse(_FlatMessage):
     ok: bool
     peer_token: str | None = None
     expires_in_sec: int = 0
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "peer_token": self.peer_token,
-            "expires_in_sec": self.expires_in_sec,
-            "error": self.error,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TokenRefreshResponse":
@@ -224,12 +194,9 @@ class TokenRefreshResponse:
 
 
 @dataclass
-class ChatRequest:
+class ChatRequest(_FlatMessage):
     peer_token: str
     prompt: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"peer_token": self.peer_token, "prompt": self.prompt}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatRequest":
@@ -237,12 +204,9 @@ class ChatRequest:
 
 
 @dataclass
-class ChatResponse:
+class ChatResponse(_FlatMessage):
     response: str
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"response": self.response, "error": self.error}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatResponse":
@@ -250,17 +214,10 @@ class ChatResponse:
 
 
 @dataclass
-class ChatStartRequest:
+class ChatStartRequest(_FlatMessage):
     peer_token: str
     prompt: str
     session_hint: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "prompt": self.prompt,
-            "session_hint": self.session_hint,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatStartRequest":
@@ -272,12 +229,9 @@ class ChatStartRequest:
 
 
 @dataclass
-class ChatStartResponse:
+class ChatStartResponse(_FlatMessage):
     chat_id: str
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"chat_id": self.chat_id, "error": self.error}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatStartResponse":
@@ -285,19 +239,11 @@ class ChatStartResponse:
 
 
 @dataclass
-class ChatStreamRequest:
+class ChatStreamRequest(_FlatMessage):
     peer_token: str
     chat_id: str
     cursor: int = 0
     timeout_sec: float = 30.0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "chat_id": self.chat_id,
-            "cursor": self.cursor,
-            "timeout_sec": self.timeout_sec,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatStreamRequest":
@@ -310,19 +256,11 @@ class ChatStreamRequest:
 
 
 @dataclass
-class ChatStreamResponse:
+class ChatStreamResponse(_FlatMessage):
     events: list[dict[str, Any]] = field(default_factory=list)
     done: bool = False
     next_cursor: int = 0
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "events": self.events,
-            "done": self.done,
-            "next_cursor": self.next_cursor,
-            "error": self.error,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ChatStreamResponse":
@@ -335,17 +273,10 @@ class ChatStreamResponse:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatCancelRequest:
+class ChatCancelRequest(_FlatMessage):
     peer_token: str
     chat_id: str
     reason: str = "user_interrupt"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "chat_id": self.chat_id,
-            "reason": self.reason,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChatCancelRequest":
@@ -357,17 +288,10 @@ class ChatCancelRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatCancelResponse:
+class ChatCancelResponse(_FlatMessage):
     ok: bool
     already_done: bool = False
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "already_done": self.already_done,
-            "error": self.error,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChatCancelResponse":
@@ -379,21 +303,12 @@ class ChatCancelResponse:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatControlRequest:
+class ChatControlRequest(_FlatMessage):
     peer_token: str
     chat_id: str
     control_id: str
     action: str
     content: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "chat_id": self.chat_id,
-            "control_id": self.control_id,
-            "action": self.action,
-            "content": self.content,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChatControlRequest":
@@ -417,23 +332,13 @@ class ChatControlRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class ChatControlResponse:
+class ChatControlResponse(_FlatMessage):
     ok: bool
     control_id: str
     outcome: str
     steering_id: str | None = None
     reason: str | None = None
     message: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "control_id": self.control_id,
-            "outcome": self.outcome,
-            "steering_id": self.steering_id,
-            "reason": self.reason,
-            "message": self.message,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ChatControlResponse":
@@ -448,21 +353,12 @@ class ChatControlResponse:
 
 
 @dataclass
-class ApprovalReplyRequest:
+class ApprovalReplyRequest(_FlatMessage):
     peer_token: str
     chat_id: str
     approval_id: str
     decision: str
     reason: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "chat_id": self.chat_id,
-            "approval_id": self.approval_id,
-            "decision": self.decision,
-            "reason": self.reason,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ApprovalReplyRequest":
@@ -476,12 +372,9 @@ class ApprovalReplyRequest:
 
 
 @dataclass
-class ApprovalReplyResponse:
+class ApprovalReplyResponse(_FlatMessage):
     ok: bool
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"ok": self.ok, "error": self.error}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ApprovalReplyResponse":
@@ -489,23 +382,13 @@ class ApprovalReplyResponse:
 
 
 @dataclass
-class InteractionReplyRequest:
+class InteractionReplyRequest(_FlatMessage):
     peer_token: str
     chat_id: str
     request_id: str
     value: Any = None
     cancelled: bool = False
     reason: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "peer_token": self.peer_token,
-            "chat_id": self.chat_id,
-            "request_id": self.request_id,
-            "value": self.value,
-            "cancelled": self.cancelled,
-            "reason": self.reason,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "InteractionReplyRequest":
@@ -520,12 +403,9 @@ class InteractionReplyRequest:
 
 
 @dataclass
-class InteractionReplyResponse:
+class InteractionReplyResponse(_FlatMessage):
     ok: bool
     error: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"ok": self.ok, "error": self.error}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "InteractionReplyResponse":
@@ -538,19 +418,11 @@ class InteractionReplyResponse:
 
 
 @dataclass
-class ExecToolRequest:
+class ExecToolRequest(_FlatMessage):
     tool_name: str
     args: dict[str, Any] = field(default_factory=dict)
     cwd: str | None = None
     timeout_sec: int = 30
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "tool_name": self.tool_name,
-            "args": self.args,
-            "cwd": self.cwd,
-            "timeout_sec": self.timeout_sec,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ExecToolRequest":
@@ -563,21 +435,12 @@ class ExecToolRequest:
 
 
 @dataclass
-class ExecToolResult:
+class ExecToolResult(_FlatMessage):
     ok: bool
     result: str = ""
     error_code: str | None = None
     error_message: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "result": self.result,
-            "error_code": self.error_code,
-            "error_message": self.error_message,
-            "meta": self.meta,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ExecToolResult":
@@ -591,19 +454,11 @@ class ExecToolResult:
 
 
 @dataclass
-class WorkspaceRequest:
+class WorkspaceRequest(_FlatMessage):
     operation: str
     args: dict[str, Any] = field(default_factory=dict)
     cwd: str | None = None
     timeout_sec: int = 30
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "operation": self.operation,
-            "args": self.args,
-            "cwd": self.cwd,
-            "timeout_sec": self.timeout_sec,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WorkspaceRequest":
@@ -616,19 +471,11 @@ class WorkspaceRequest:
 
 
 @dataclass
-class WorkspaceResult:
+class WorkspaceResult(_FlatMessage):
     ok: bool
     data: dict[str, Any] = field(default_factory=dict)
     error_code: str | None = None
     error_message: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "data": self.data,
-            "error_code": self.error_code,
-            "error_message": self.error_message,
-        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "WorkspaceResult":
@@ -646,13 +493,10 @@ class WorkspaceResult:
 
 
 @dataclass
-class ToolStreamChunk:
+class ToolStreamChunk(_FlatMessage):
     chunk_type: str  # "stdout" | "stderr" | "exit"
     data: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"chunk_type": self.chunk_type, "data": self.data, "meta": self.meta}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ToolStreamChunk":
@@ -669,12 +513,9 @@ class ToolStreamChunk:
 
 
 @dataclass(frozen=True, slots=True)
-class DisconnectRequest:
+class DisconnectRequest(_FlatMessage):
     peer_token: str
     reason: str = "peer_initiated"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"peer_token": self.peer_token, "reason": self.reason}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DisconnectRequest":
@@ -685,11 +526,8 @@ class DisconnectRequest:
 
 
 @dataclass
-class DisconnectNotice:
+class DisconnectNotice(_FlatMessage):
     reason: str = "peer_initiated"
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"reason": self.reason}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "DisconnectNotice":
@@ -697,11 +535,8 @@ class DisconnectNotice:
 
 
 @dataclass
-class CleanupRequest:
+class CleanupRequest(_FlatMessage):
     pass
-
-    def to_dict(self) -> dict[str, Any]:
-        return {}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "CleanupRequest":
@@ -709,17 +544,10 @@ class CleanupRequest:
 
 
 @dataclass
-class CleanupResult:
+class CleanupResult(_FlatMessage):
     ok: bool
     removed_items: list[str] = field(default_factory=list)
     error_message: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": self.ok,
-            "removed_items": self.removed_items,
-            "error_message": self.error_message,
-        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "CleanupResult":
@@ -736,12 +564,9 @@ class CleanupResult:
 
 
 @dataclass
-class ErrorMessage:
+class ErrorMessage(_FlatMessage):
     code: str
     message: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"code": self.code, "message": self.message}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "ErrorMessage":

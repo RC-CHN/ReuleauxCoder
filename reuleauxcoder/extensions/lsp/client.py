@@ -252,7 +252,7 @@ class LspClient:
 
     async def did_open(self, file_path: Path, content: str) -> None:
         """Notify the server that a file has been opened."""
-        uri = self._file_uri(file_path)
+        uri = protocol.file_uri(file_path)
         self._document_versions[uri] = 1
         await self._send_notification(
             "textDocument/didOpen",
@@ -270,7 +270,7 @@ class LspClient:
         self, file_path: Path, content: str, version: int | None = None
     ) -> None:
         """Notify the server that a file has changed."""
-        uri = self._file_uri(file_path)
+        uri = protocol.file_uri(file_path)
         current = self._document_versions.get(uri, 0)
         next_version = current + 1 if version is None else max(version, current + 1)
         self._document_versions[uri] = next_version
@@ -291,7 +291,7 @@ class LspClient:
             "textDocument/didSave",
             {
                 "textDocument": {
-                    "uri": self._file_uri(file_path),
+                    "uri": protocol.file_uri(file_path),
                 }
             },
         )
@@ -315,7 +315,7 @@ class LspClient:
         This method waits for at least one publishDiagnostics notification
         for the given file, or returns an empty list on timeout.
         """
-        file_uri = self._file_uri(file_path)
+        file_uri = protocol.file_uri(file_path)
         current_generation = self._diagnostic_generations.get(file_uri, 0)
         if after_generation is None:
             baseline = (
@@ -339,15 +339,15 @@ class LspClient:
 
     def diagnostics_generation(self, file_path: Path) -> int:
         """Return the latest publish generation observed for one document."""
-        return self._diagnostic_generations.get(self._file_uri(file_path), 0)
+        return self._diagnostic_generations.get(protocol.file_uri(file_path), 0)
 
     def document_version(self, file_path: Path) -> int:
         """Return the last monotonically increasing version sent for a document."""
-        return self._document_versions.get(self._file_uri(file_path), 0)
+        return self._document_versions.get(protocol.file_uri(file_path), 0)
 
     def diagnostic_document_version(self, file_path: Path) -> int:
         """Return the document version associated with the latest publish."""
-        return self._diagnostic_document_versions.get(self._file_uri(file_path), 0)
+        return self._diagnostic_document_versions.get(protocol.file_uri(file_path), 0)
 
     # === Active Tool Requests ===
 
@@ -360,7 +360,7 @@ class LspClient:
         """Send a synchronous LSP request and wait for the response."""
         result = await self._send_request(method, params, timeout=timeout)
         try:
-            self._validate_active_result(method, result)
+            protocol.validate_active_result(method, result)
         except LspProtocolMessageError as error:
             self._report_protocol_message_failure(error)
             raise
@@ -838,7 +838,7 @@ class LspClient:
                 current_version,
             )
             return
-        items = self._decode_diagnostics(params.get("diagnostics"))
+        items = protocol.decode_diagnostics(params.get("diagnostics"))
 
         # publishDiagnostics is a full replacement for this document. Keeping
         # the key for an empty list is essential: it signals that stale errors
@@ -854,7 +854,7 @@ class LspClient:
     async def _pull_document_diagnostics(self, file_path: Path) -> None:
         if not self._supports_pull_diagnostics:
             return
-        uri = self._file_uri(file_path)
+        uri = protocol.file_uri(file_path)
         params: dict[str, Any] = {"textDocument": {"uri": uri}}
         if result_id := self._diagnostic_result_ids.get(uri):
             params["previousResultId"] = result_id
@@ -877,7 +877,7 @@ class LspClient:
         if kind == "unchanged":
             items = list(self._diagnostics_snapshots.get(uri, []))
         elif kind == "full":
-            items = self._decode_diagnostics(result.get("items"))
+            items = protocol.decode_diagnostics(result.get("items"))
         else:
             raise LspProtocolMessageError("LSP pull diagnostics kind is invalid")
         result_id = result.get("resultId")
@@ -954,30 +954,3 @@ class LspClient:
         self._document_versions.clear()
         self._supports_pull_diagnostics = False
 
-    # Keep the original helper signatures for callers of LspClient.
-    @classmethod
-    def _decode_diagnostics(cls, diagnostics_raw: object) -> list[Diagnostic]:
-        return protocol.decode_diagnostics(diagnostics_raw)
-
-    @classmethod
-    def _validate_active_result(cls, method: str, result: object) -> None:
-        protocol.validate_active_result(method, result)
-
-    @classmethod
-    def _valid_location(cls, value: object, *, allow_link: bool = True) -> bool:
-        return protocol.valid_location(value, allow_link=allow_link)
-
-    @classmethod
-    def _valid_range(cls, value: object) -> bool:
-        return protocol.valid_range(value)
-
-    @staticmethod
-    def _valid_position(value: object) -> bool:
-        return protocol.valid_position(value)
-
-    @classmethod
-    def _valid_symbols(cls, values: list[object]) -> bool:
-        return protocol.valid_symbols(values)
-
-    def _file_uri(self, file_path: Path) -> str:
-        return protocol.file_uri(file_path)

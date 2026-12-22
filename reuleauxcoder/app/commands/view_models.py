@@ -339,31 +339,6 @@ class SubagentJobsViewModel:
 
 
 @dataclass(frozen=True, slots=True)
-class MCPServerViewModel:
-    name: str
-    enabled: bool
-    runtime_connected: bool
-
-
-@dataclass(frozen=True, slots=True)
-class MCPServersViewModel:
-    servers: tuple[MCPServerViewModel, ...]
-    view_type: str = "mcp_servers"
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "servers": [
-                {
-                    "name": server.name,
-                    "enabled": server.enabled,
-                    "runtime_connected": server.runtime_connected,
-                }
-                for server in self.servers
-            ]
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class SessionSummaryViewModel:
     session_id: str
     model: str

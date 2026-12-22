@@ -36,7 +36,6 @@ from reuleauxcoder.domain.runtime.events import (
     ViewRequested,
     is_transient_runtime_payload,
 )
-from reuleauxcoder.domain.approval import ApprovalSection
 from reuleauxcoder.presentation.models import (
     AssistantCell,
     ApprovalCell,
@@ -269,42 +268,6 @@ class PresentationReducer:
                 level=level,
                 category=category,
                 group_id=group_id,
-            )
-        )
-
-    def hydrate_approval(
-        self,
-        *,
-        request_id: str,
-        title: str,
-        summary: str,
-        sections: tuple[ApprovalSection, ...],
-    ) -> tuple[PresentationChange, ...]:
-        """Attach the typed human review to its runtime approval cell.
-
-        Runtime events own approval lifecycle and correlation.  The interaction
-        adapter owns the richer review body, so it fills that body into the
-        same stable transcript cell instead of creating a second UI-only card.
-        """
-        cell_id = f"approval:{request_id}"
-        existing = self.state.transcript.get(cell_id)
-        if isinstance(existing, ApprovalCell):
-            return self._replace(
-                next_revision(
-                    existing,
-                    title=title,
-                    summary=summary,
-                    sections=sections,
-                )
-            )
-        return self._append(
-            ApprovalCell(
-                id=cell_id,
-                request_id=request_id,
-                title=title,
-                status="pending",
-                summary=summary,
-                sections=sections,
             )
         )
 

@@ -187,6 +187,23 @@ def _is_valid_token_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_persisted_counter(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _MAX_PERSISTED_COUNTER
+    )
+
+
+def _is_nonnegative_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
 def _bounded_projection_count(value: object) -> int:
     if not _is_valid_token_count(value):
         return 0
@@ -660,12 +677,7 @@ class SessionPayloadValidator:
         PlanController.validate_items(plan_items)
         for key in ("revision", "session_generation"):
             value = plan.get(key, 0)
-            if (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-                or value > _MAX_PERSISTED_COUNTER
-            ):
+            if not _is_persisted_counter(value):
                 raise ValueError("runtime plan revision is invalid")
         for key in ("owner_agent_id", "explanation", "event_id"):
             value = plan.get(key)
@@ -684,12 +696,7 @@ class SessionPayloadValidator:
             }:
                 raise ValueError("runtime progress phase is invalid")
             revision = progress.get("revision", 0)
-            if (
-                not isinstance(revision, int)
-                or isinstance(revision, bool)
-                or revision < 0
-                or revision > _MAX_PERSISTED_COUNTER
-            ):
+            if not _is_persisted_counter(revision):
                 raise ValueError("runtime progress revision is invalid")
             for key in ("summary", "next", "event_id"):
                 value = progress.get(key)
@@ -725,12 +732,7 @@ class SessionPayloadValidator:
             "plan_revision",
         ):
             value = payload.get(key, 0 if key == "plan_revision" else None)
-            if (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-                or value > _MAX_PERSISTED_COUNTER
-            ):
+            if not _is_persisted_counter(value):
                 raise ValueError("request record counter is invalid")
         for key in (
             "replay_envelope_hash",
@@ -778,12 +780,7 @@ class SessionPayloadValidator:
             "cache_epoch",
         ):
             value = payload.get(key, 0)
-            if (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-                or value > _MAX_PERSISTED_COUNTER
-            ):
+            if not _is_persisted_counter(value):
                 raise ValueError("checkpoint counter is invalid")
         for key in (
             "actual_prompt_tokens",
@@ -792,20 +789,10 @@ class SessionPayloadValidator:
             "reclaimed_tokens",
         ):
             value = payload.get(key)
-            if value is not None and (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < 0
-                or value > _MAX_PERSISTED_COUNTER
-            ):
+            if value is not None and not _is_persisted_counter(value):
                 raise ValueError("checkpoint optional counter is invalid")
         created_at = payload.get("created_at")
-        if (
-            not isinstance(created_at, (int, float))
-            or isinstance(created_at, bool)
-            or not math.isfinite(created_at)
-            or created_at < 0
-        ):
+        if not _is_nonnegative_finite_number(created_at):
             raise ValueError("checkpoint timestamp is invalid")
 
     @staticmethod
@@ -826,30 +813,19 @@ class SessionPayloadValidator:
             or not kind
             or len(kind) > 64
             or re.fullmatch(r"[A-Za-z0-9_.-]+", kind) is None
-            or not isinstance(seq, int)
-            or isinstance(seq, bool)
+            or not _is_persisted_counter(seq)
             or seq <= 0
-            or seq > _MAX_PERSISTED_COUNTER
             or not isinstance(payload.get("payload"), dict)
         ):
             raise ValueError("history event identity is invalid")
         for key in ("schema_version", "session_generation"):
             value = payload.get(key, 1 if key == "schema_version" else 0)
-            if (
-                not isinstance(value, int)
-                or isinstance(value, bool)
-                or value < (1 if key == "schema_version" else 0)
-                or (key == "schema_version" and value > 2)
-                or (key == "session_generation" and value > _MAX_PERSISTED_COUNTER)
-            ):
+            if not _is_persisted_counter(value):
+                raise ValueError("history event version is invalid")
+            if key == "schema_version" and value not in (1, 2):
                 raise ValueError("history event version is invalid")
         timestamp = payload.get("timestamp", payload.get("created_at", 0.0))
-        if (
-            not isinstance(timestamp, (int, float))
-            or isinstance(timestamp, bool)
-            or not math.isfinite(timestamp)
-            or timestamp < 0
-        ):
+        if not _is_nonnegative_finite_number(timestamp):
             raise ValueError("history event timestamp is invalid")
         session_id = payload.get("session_id")
         if session_id is not None and (
@@ -935,19 +911,11 @@ class SessionPayloadValidator:
                 "local_history_estimate",
             ):
                 value = event_payload.get(key)
-                if (
-                    not isinstance(value, int)
-                    or isinstance(value, bool)
-                    or value < 0
-                    or value > _MAX_PERSISTED_COUNTER
-                ):
+                if not _is_persisted_counter(value):
                     raise ValueError("history usage counter is invalid")
             cached_input_tokens = event_payload.get("cached_input_tokens")
-            if cached_input_tokens is not None and (
-                not isinstance(cached_input_tokens, int)
-                or isinstance(cached_input_tokens, bool)
-                or cached_input_tokens < 0
-                or cached_input_tokens > _MAX_PERSISTED_COUNTER
+            if cached_input_tokens is not None and not _is_persisted_counter(
+                cached_input_tokens
             ):
                 raise ValueError("history cached usage is invalid")
             for key in ("request_boundary", "model_profile"):
@@ -964,10 +932,7 @@ class SessionPayloadValidator:
                 raise ValueError("history steering content is invalid")
             generation = event_payload.get("generation")
             if (
-                not isinstance(generation, int)
-                or isinstance(generation, bool)
-                or generation < 0
-                or generation > _MAX_PERSISTED_COUNTER
+                not _is_persisted_counter(generation)
                 or generation != payload.get("session_generation")
                 or (
                     payload.get("turn_id") is not None
@@ -1010,10 +975,7 @@ class SessionPayloadValidator:
                 or not checkpoint_id
                 or not isinstance(view_event_id, str)
                 or not view_event_id
-                or not isinstance(history_version, int)
-                or isinstance(history_version, bool)
-                or history_version < 0
-                or history_version > _MAX_PERSISTED_COUNTER
+                or not _is_persisted_counter(history_version)
             ):
                 raise ValueError("history checkpoint is invalid")
         elif kind == "plan_updated":
@@ -1027,10 +989,7 @@ class SessionPayloadValidator:
                 or not owner
                 or not isinstance(tool_call_id, str)
                 or not tool_call_id
-                or not isinstance(revision, int)
-                or isinstance(revision, bool)
-                or revision < 0
-                or revision > _MAX_PERSISTED_COUNTER
+                or not _is_persisted_counter(revision)
                 or not isinstance(generation, int)
                 or isinstance(generation, bool)
                 or generation != payload.get("session_generation")
@@ -1056,10 +1015,7 @@ class SessionPayloadValidator:
                 or not owner
                 or not isinstance(tool_call_id, str)
                 or not tool_call_id
-                or not isinstance(revision, int)
-                or isinstance(revision, bool)
-                or revision < 0
-                or revision > _MAX_PERSISTED_COUNTER
+                or not _is_persisted_counter(revision)
                 or not isinstance(generation, int)
                 or isinstance(generation, bool)
                 or generation != payload.get("session_generation")
@@ -1103,12 +1059,7 @@ class SessionPayloadValidator:
                 "max_rounds",
             ):
                 value = event_payload.get(key, 0)
-                if (
-                    not isinstance(value, int)
-                    or isinstance(value, bool)
-                    or value < 0
-                    or value > _MAX_PERSISTED_COUNTER
-                ):
+                if not _is_persisted_counter(value):
                     raise ValueError("subagent job counter is invalid")
             if event_payload.get("generation") != payload.get("session_generation"):
                 raise ValueError("subagent job generation is invalid")
@@ -1121,12 +1072,7 @@ class SessionPayloadValidator:
                 "active_seconds",
             ):
                 value = event_payload.get(key)
-                if value is not None and (
-                    not isinstance(value, (int, float))
-                    or isinstance(value, bool)
-                    or not math.isfinite(value)
-                    or value < 0
-                ):
+                if value is not None and not _is_nonnegative_finite_number(value):
                     raise ValueError("subagent job timestamp is invalid")
             if event_payload.get("created_at") is None:
                 raise ValueError("subagent job created_at is missing")
@@ -1180,12 +1126,7 @@ class SessionPayloadValidator:
                 raise ValueError("subagent communication identity is invalid")
             for key in ("generation", "seq"):
                 value = event_payload.get(key)
-                if (
-                    not isinstance(value, int)
-                    or isinstance(value, bool)
-                    or value < 0
-                    or value > _MAX_PERSISTED_COUNTER
-                ):
+                if not _is_persisted_counter(value):
                     raise ValueError("subagent communication counter is invalid")
             if event_payload.get("generation") != payload.get("session_generation"):
                 raise ValueError("subagent communication generation is invalid")
@@ -1205,10 +1146,7 @@ class SessionPayloadValidator:
                         raise ValueError("subagent communication peer is invalid")
                 created_at = event_payload.get("created_at")
                 if (
-                    not isinstance(created_at, (int, float))
-                    or isinstance(created_at, bool)
-                    or not math.isfinite(created_at)
-                    or created_at < 0
+                    not _is_nonnegative_finite_number(created_at)
                     or event_payload.get("kind") not in _SUBAGENT_MESSAGE_KINDS
                 ):
                     raise ValueError("subagent communication metadata is invalid")

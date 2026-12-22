@@ -45,11 +45,11 @@ from reuleauxcoder.infrastructure.persistence.session_io import (
 from reuleauxcoder.infrastructure.persistence.session_paths import session_storage_path
 from reuleauxcoder.infrastructure.persistence.session_validation import (
     _HISTORY_COMPLETENESS_VALUES,
-    _MAX_PERSISTED_COUNTER,
     _MAX_REQUEST_RECORDS,
     _SESSION_STORAGE_SCHEMA_VERSION,
     SessionPayloadValidator,
     SessionRestoreError,
+    _is_persisted_counter,
     _is_safe_artifact_id,
     _is_valid_token_count,
     _RestoreIssueCollector,
@@ -556,10 +556,7 @@ def load_session_directory(
     expected_last_event_seq = manifest.get("last_event_seq")
     trusted_last_event_seq = (
         expected_last_event_seq
-        if isinstance(expected_last_event_seq, int)
-        and not isinstance(expected_last_event_seq, bool)
-        and expected_last_event_seq >= 0
-        and expected_last_event_seq <= _MAX_PERSISTED_COUNTER
+        if _is_persisted_counter(expected_last_event_seq)
         else 0
     )
     history_result = read_history(
@@ -669,12 +666,7 @@ def load_session_directory(
             return []
         return paths[-max_records:] if max_records else paths
 
-    if "event_count" in manifest and (
-        not isinstance(expected_event_count, int)
-        or isinstance(expected_event_count, bool)
-        or expected_event_count < 0
-        or expected_event_count > _MAX_PERSISTED_COUNTER
-    ):
+    if "event_count" in manifest and not _is_persisted_counter(expected_event_count):
         record_restore_issue(
             "history_validate",
             "HistoryEventCountValidationError",
@@ -689,12 +681,7 @@ def load_session_directory(
         )
         history_restore_degraded = True
     if "last_event_seq" in manifest:
-        if (
-            not isinstance(expected_last_event_seq, int)
-            or isinstance(expected_last_event_seq, bool)
-            or expected_last_event_seq < 0
-            or expected_last_event_seq > _MAX_PERSISTED_COUNTER
-        ):
+        if not _is_persisted_counter(expected_last_event_seq):
             record_restore_issue(
                 "history_validate",
                 "HistoryLastEventSequenceValidationError",
@@ -969,12 +956,7 @@ def load_history_events(
                 _validate_strict_utf8_tree(payload)
                 if isinstance(payload, dict):
                     raw_seq = payload.get("seq")
-                    if (
-                        isinstance(raw_seq, int)
-                        and not isinstance(raw_seq, bool)
-                        and raw_seq >= 0
-                        and raw_seq <= _MAX_PERSISTED_COUNTER
-                    ):
+                    if _is_persisted_counter(raw_seq):
                         decoded_sequence_floor = max(decoded_sequence_floor, raw_seq)
                 SessionPayloadValidator._validate_history_event_payload(
                     payload,

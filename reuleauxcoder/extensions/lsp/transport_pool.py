@@ -7,7 +7,6 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from reuleauxcoder.domain.runtime.performance import PerformanceValue
 from reuleauxcoder.extensions.lsp.client import (
@@ -893,13 +892,6 @@ class TransportPoolMixin(LspStatusMixin):
             ),
             implementation=launch.implementation,
         )
-
-    def _resolve_init_opts(self, lang: LanguageId) -> dict[str, Any] | None:
-        """Get initialization options from config override."""
-        cfg_override = self._config.get_override(lang.name.lower())
-        if cfg_override and cfg_override.init_opts is not None:
-            return cfg_override.init_opts
-        return None
 
     def _get_workspace_root_override(self, lang: LanguageId) -> str | None:
         """Get config-level workspace_root override for a language."""

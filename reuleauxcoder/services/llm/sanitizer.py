@@ -89,44 +89,6 @@ def _sanitize_messages_for_llm_core(
     return final_messages
 
 
-def _sanitize_messages_for_reasoning_replay_none(
-    messages: list[dict],
-    *,
-    preserve_reasoning_content: bool = True,
-    backfill_reasoning_content_for_tool_calls: bool = False,
-    reasoning_replay_placeholder: str = DEFAULT_REASONING_REPLAY_PLACEHOLDER,
-    thinking_enabled: bool = False,
-) -> list[dict]:
-    return _sanitize_messages_for_llm_core(
-        messages,
-        preserve_reasoning_content=preserve_reasoning_content,
-        backfill_reasoning_content_for_tool_calls=backfill_reasoning_content_for_tool_calls,
-        require_reasoning_content_for_tool_calls=False,
-        replay_reasoning_for_non_tool_assistant=False,
-        reasoning_replay_placeholder=reasoning_replay_placeholder,
-        thinking_enabled=thinking_enabled,
-    )
-
-
-def _sanitize_messages_for_reasoning_replay_tool_calls(
-    messages: list[dict],
-    *,
-    preserve_reasoning_content: bool = True,
-    backfill_reasoning_content_for_tool_calls: bool = False,
-    reasoning_replay_placeholder: str = DEFAULT_REASONING_REPLAY_PLACEHOLDER,
-    thinking_enabled: bool = False,
-) -> list[dict]:
-    return _sanitize_messages_for_llm_core(
-        messages,
-        preserve_reasoning_content=preserve_reasoning_content,
-        backfill_reasoning_content_for_tool_calls=backfill_reasoning_content_for_tool_calls,
-        require_reasoning_content_for_tool_calls=preserve_reasoning_content,
-        replay_reasoning_for_non_tool_assistant=False,
-        reasoning_replay_placeholder=reasoning_replay_placeholder,
-        thinking_enabled=thinking_enabled,
-    )
-
-
 def sanitize_messages_for_llm(
     messages: list[dict],
     *,
@@ -141,21 +103,10 @@ def sanitize_messages_for_llm(
     """Public entry point: repair/trim messages, dispatching by reasoning_replay_mode."""
     if reasoning_replay_mode is not None:
         mode = _normalize_reasoning_replay_mode(reasoning_replay_mode)
-        if mode == "tool_calls":
-            return _sanitize_messages_for_reasoning_replay_tool_calls(
-                messages,
-                preserve_reasoning_content=preserve_reasoning_content,
-                backfill_reasoning_content_for_tool_calls=backfill_reasoning_content_for_tool_calls,
-                reasoning_replay_placeholder=reasoning_replay_placeholder,
-                thinking_enabled=thinking_enabled,
-            )
-        return _sanitize_messages_for_reasoning_replay_none(
-            messages,
-            preserve_reasoning_content=preserve_reasoning_content,
-            backfill_reasoning_content_for_tool_calls=backfill_reasoning_content_for_tool_calls,
-            reasoning_replay_placeholder=reasoning_replay_placeholder,
-            thinking_enabled=thinking_enabled,
+        require_reasoning_content_for_tool_calls = (
+            preserve_reasoning_content if mode == "tool_calls" else False
         )
+        replay_reasoning_for_non_tool_assistant = False
 
     return _sanitize_messages_for_llm_core(
         messages,

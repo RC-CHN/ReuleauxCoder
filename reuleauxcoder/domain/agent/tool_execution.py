@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from difflib import get_close_matches
 import time
 from types import MappingProxyType
-from typing import TYPE_CHECKING, List, cast
+from typing import TYPE_CHECKING, Any, List, cast
 
 if TYPE_CHECKING:
     from reuleauxcoder.domain.agent.agent import Agent
@@ -240,55 +240,53 @@ class ToolExecutor:
         return _CompatibilityStopSignal()
 
     def _emit_post_effect_diagnostic(
-        self, tc: "ToolCall", failure: tuple[str, str, int], failures: _PostEffectFailureCollector
+        self,
+        failure: tuple[str, str, int],
+        failures: _PostEffectFailureCollector,
+        *,
+        tool_call: "ToolCall | None" = None,
+        batch_size: int | None = None,
     ) -> None:
         phase, error_type, count = failure
+        if tool_call is not None:
+            message = (
+                "Secondary tool processing failed after the primary outcome "
+                f"was fixed (phase={phase}, error_type={error_type}, "
+                f"count={count})."
+            )
+            details: dict[str, Any] = {
+                "tool_name": tool_call.name,
+                "tool_call_id": tool_call.id,
+                "phase": phase,
+                "error_type": error_type,
+                "count": count,
+            }
+        elif batch_size is not None:
+            message = (
+                "Secondary parallel-batch processing failed after all tool "
+                "outcomes were fixed "
+                f"(phase={phase}, error_type={error_type}, count={count})."
+            )
+            details = {
+                "scope": "parallel_batch",
+                "tool_count": batch_size,
+                "phase": phase,
+                "error_type": error_type,
+                "count": count,
+            }
+        else:
+            raise ValueError("post-effect diagnostic requires a tool call or batch size")
         try:
             self.agent._emit_event(
                 AgentEvent.diagnostic(
-                    "Secondary tool processing failed after the primary outcome "
-                    f"was fixed (phase={phase}, error_type={error_type}, "
-                    f"count={count}).",
+                    message,
                     code="tool.post_effect_failure",
-                    details={
-                        "tool_name": tc.name,
-                        "tool_call_id": tc.id,
-                        "phase": phase,
-                        "error_type": error_type,
-                        "count": count,
-                    },
+                    details=details,
                 )
             )
         except BaseException as error:
             # The model-facing result still carries the same safe fact. A
             # broken event sink cannot replace the primary tool outcome.
-            self._capture_post_effect_failure(failures, "post_effect_diagnostic", error)
-
-    def _emit_batch_post_effect_diagnostic(
-        self,
-        failure: tuple[str, str, int],
-        failures: _PostEffectFailureCollector,
-        *,
-        tool_count: int,
-    ) -> None:
-        phase, error_type, count = failure
-        try:
-            self.agent._emit_event(
-                AgentEvent.diagnostic(
-                    "Secondary parallel-batch processing failed after all tool "
-                    "outcomes were fixed "
-                    f"(phase={phase}, error_type={error_type}, count={count}).",
-                    code="tool.post_effect_failure",
-                    details={
-                        "scope": "parallel_batch",
-                        "tool_count": tool_count,
-                        "phase": phase,
-                        "error_type": error_type,
-                        "count": count,
-                    },
-                )
-            )
-        except BaseException as error:
             self._capture_post_effect_failure(failures, "post_effect_diagnostic", error)
 
     def _retain_runtime_failures(self, facts: tuple[tuple[str, str, int], ...]) -> None:
@@ -324,8 +322,8 @@ class ToolExecutor:
     ) -> None:
         failures = _PostEffectFailureCollector()
         self._capture_post_effect_failure(failures, phase, error)
-        self._emit_batch_post_effect_diagnostic(
-            failures.snapshot()[0], failures, tool_count=tool_count
+        self._emit_post_effect_diagnostic(
+            failures.snapshot()[0], failures, batch_size=tool_count
         )
         self._publish_runtime_failures(failures.snapshot())
 
@@ -547,7 +545,9 @@ class ToolExecutor:
         except BaseException as error:
             self._capture_post_effect_failure(failures, "call_total_monitor", error)
         if failures:
-            self._emit_post_effect_diagnostic(tool_call, failures.snapshot()[0], failures)
+            self._emit_post_effect_diagnostic(
+                failures.snapshot()[0], failures, tool_call=tool_call
+            )
         published = self._publish_post_effect_outcome(tool_call, tool_call.name, outcome, failures)
         return published.model_message_content
 
@@ -1249,7 +1249,7 @@ class ToolExecutor:
             )
             if failures:
                 self._emit_post_effect_diagnostic(
-                    tool_calls[index], failures.snapshot()[0], failures
+                    failures.snapshot()[0], failures, tool_call=tool_calls[index]
                 )
             return self._publish_post_effect_outcome(
                 tool_calls[index], tool_calls[index].name, outcome, failures
