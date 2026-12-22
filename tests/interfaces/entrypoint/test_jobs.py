@@ -533,3 +533,17 @@ def test_atomic_snapshot_retries_windows_sharing_violation(tmp_path, monkeypatch
     target = tmp_path / "state.json"
     atomic_json(target, {"status": "complete"})
     assert read_json(target) == {"status": "complete"} and len(calls) == 2
+
+    original_read = Path.read_text
+    read_calls = []
+
+    def flaky_read(self, *args, **kwargs):
+        read_calls.append(1)
+        if len(read_calls) == 1:
+            error = PermissionError("Access denied")
+            error.winerror = 5
+            raise error
+        return original_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+    assert read_json(target) == {"status": "complete"} and len(read_calls) == 2

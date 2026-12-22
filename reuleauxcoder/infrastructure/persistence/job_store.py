@@ -23,6 +23,18 @@ def valid_id(value: str) -> str:
     return value
 
 
+def _retry_windows_sharing(operation):
+    for attempt in range(21):
+        try:
+            return operation()
+        except PermissionError as error:
+            # Windows readers/virus scanners may briefly deny replacement or
+            # reads during concurrent atomic swaps; surface persistent errors.
+            if getattr(error, "winerror", None) not in {5, 32} or attempt == 20:
+                raise
+            time.sleep(0.01)
+
+
 def atomic_json(path: Path, value):
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
@@ -32,16 +44,7 @@ def atomic_json(path: Path, value):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(21):
-            try:
-                os.replace(temporary, path)
-                break
-            except PermissionError as error:
-                # Windows readers/virus scanners may briefly deny replacement.
-                # Keep the old complete snapshot, and surface persistent errors.
-                if getattr(error, "winerror", None) not in {5, 32} or attempt == 20:
-                    raise
-                time.sleep(0.01)
+        _retry_windows_sharing(lambda: os.replace(temporary, path))
         if os.name != "nt":
             descriptor = os.open(path.parent, os.O_RDONLY)
             try:
@@ -53,7 +56,7 @@ def atomic_json(path: Path, value):
 
 
 def read_json(path: Path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(_retry_windows_sharing(lambda: path.read_text(encoding="utf-8")))
 
 
 class LeaseBusy(RuntimeError):
