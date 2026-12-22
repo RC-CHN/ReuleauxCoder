@@ -443,8 +443,8 @@ def _attempt(
             "cancelled": "cancelled",
         }.get(outcome, "failed")
     worktree_info = None
-    if worktree_record is not None and cleanup_error is not None:
-        worktree_info = {
+    if worktree_record is not None:
+        base_worktree_info = {
             "path": worktree_record.path,
             "relative_subdir": worktree_record.relative_subdir,
             "source_repo_root": worktree_record.source_repo_root,
@@ -453,82 +453,67 @@ def _attempt(
             "head_sha": None,
             "changed_files": [],
             "diff_stat": "",
-            "patch_status": "skipped_cleanup_failed",
+            "patch_status": None,
             "patch_path": None,
             "patch_sha256": None,
             "exported_tree_oid": None,
-            "patch_warning": "Skipped patch export because process/LSP shutdown did not confirm completion.",
-            "patch_error": cleanup_error["message"],
+            "patch_warning": None,
+            "patch_error": None,
         }
-    elif worktree_record is not None:
-        try:
-            inspection = verify_worktree_identity(
+        if cleanup_error is not None:
+            worktree_info = {
+                **base_worktree_info,
+                "patch_status": "skipped_cleanup_failed",
+                "patch_warning": "Skipped patch export because process/LSP shutdown did not confirm completion.",
+                "patch_error": cleanup_error["message"],
+            }
+        else:
+            try:
+                inspection = verify_worktree_identity(
+                    worktree_record,
+                    expected_run_id=worktree_record.run_id,
+                    expected_store_root=paths.store_root,
+                    expected_source_repo_root=Path(
+                        worktree_record.source_repo_root
+                    ),
+                    expected_base_sha=worktree_record.base_sha,
+                )
+                patch = export_worktree_patch(
+                    worktree_record, patch_path=paths.patch_file
+                )
+                worktree_info = {
+                    **base_worktree_info,
+                    "head_sha": inspection.head_sha,
+                    **patch,
+                }
+            except Exception as exc:
+                worktree_info = {
+                    **base_worktree_info,
+                    "patch_status": "check_failed",
+                    "patch_error": str(exc),
+                }
+            updated_record = replace(
                 worktree_record,
-                expected_run_id=worktree_record.run_id,
-                expected_store_root=paths.store_root,
-                expected_source_repo_root=Path(
-                    worktree_record.source_repo_root
-                ),
-                expected_base_sha=worktree_record.base_sha,
+                updated_at=time.time(),
+                head_sha=worktree_info["head_sha"],
+                patch_status=worktree_info["patch_status"],
+                patch_path=worktree_info["patch_path"],
+                patch_sha256=worktree_info["patch_sha256"],
+                exported_tree_oid=worktree_info["exported_tree_oid"],
+                changed_files=tuple(worktree_info["changed_files"]),
+                diff_stat=worktree_info["diff_stat"],
             )
-            patch = export_worktree_patch(
-                worktree_record, patch_path=paths.patch_file
-            )
-            worktree_info = {
-                "path": worktree_record.path,
-                "relative_subdir": worktree_record.relative_subdir,
-                "source_repo_root": worktree_record.source_repo_root,
-                "base_ref": worktree_record.base_ref,
-                "base_sha": worktree_record.base_sha,
-                "head_sha": inspection.head_sha,
-                "changed_files": patch["changed_files"],
-                "diff_stat": patch["diff_stat"],
-                "patch_status": patch["patch_status"],
-                "patch_path": patch["patch_path"],
-                "patch_sha256": patch["patch_sha256"],
-                "exported_tree_oid": patch["exported_tree_oid"],
-                "patch_warning": patch["patch_warning"],
-                "patch_error": patch["patch_error"],
-            }
-        except Exception as exc:
-            worktree_info = {
-                "path": worktree_record.path,
-                "relative_subdir": worktree_record.relative_subdir,
-                "source_repo_root": worktree_record.source_repo_root,
-                "base_ref": worktree_record.base_ref,
-                "base_sha": worktree_record.base_sha,
-                "head_sha": None,
-                "changed_files": [],
-                "diff_stat": "",
-                "patch_status": "check_failed",
-                "patch_path": None,
-                "patch_sha256": None,
-                "exported_tree_oid": None,
-                "patch_warning": None,
-                "patch_error": str(exc),
-            }
-        updated_record = replace(
-            worktree_record,
-            updated_at=time.time(),
-            head_sha=worktree_info["head_sha"],
-            patch_status=worktree_info["patch_status"],
-            patch_path=worktree_info["patch_path"],
-            patch_sha256=worktree_info["patch_sha256"],
-            exported_tree_oid=worktree_info["exported_tree_oid"],
-            changed_files=tuple(worktree_info["changed_files"]),
-            diff_stat=worktree_info["diff_stat"],
-        )
-        atomic_json(paths.worktree_file, updated_record.to_dict())
-        if worktree_info["patch_status"] == "check_failed":
-            patch_error = worktree_info["patch_error"] or (
-                "Worktree patch verification failed"
-            )
-            status = "failed"
-            error = {
-                "type": "WorktreePatchError",
-                "message": patch_error,
-            }
-            journal.event("failure", error)
+            atomic_json(paths.worktree_file, updated_record.to_dict())
+            if worktree_info["patch_status"] == "check_failed":
+                patch_error = worktree_info["patch_error"] or (
+                    "Worktree patch verification failed"
+                )
+                status = "failed"
+                error = {
+                    "type": "WorktreePatchError",
+                    "message": patch_error,
+                }
+                journal.event("failure", error)
     with lease(paths.control_lock, wait=True):
         if check_stop() and status != "failed":
             status = stop_reason

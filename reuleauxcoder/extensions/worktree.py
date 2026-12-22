@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from reuleauxcoder.infrastructure.persistence.job_store import atomic_json, lease
@@ -68,29 +68,15 @@ class WorktreeRecord:
     def to_dict(self) -> dict:
         return {
             "version": 1,
-            "run_id": self.run_id,
-            "path": self.path,
-            "source_repo_root": self.source_repo_root,
-            "source_cwd": self.source_cwd,
-            "relative_subdir": self.relative_subdir,
-            "base_ref": self.base_ref,
-            "base_sha": self.base_sha,
-            "git_common_dir": self.git_common_dir,
-            "worktree_gitdir": self.worktree_gitdir,
-            "state": self.state,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "head_sha": self.head_sha,
-            "patch_status": self.patch_status,
-            "patch_path": self.patch_path,
-            "patch_sha256": self.patch_sha256,
-            "exported_tree_oid": self.exported_tree_oid,
+            **asdict(self),
             "changed_files": list(self.changed_files),
-            "diff_stat": self.diff_stat,
         }
 
     @classmethod
     def from_dict(cls, data: Mapping) -> "WorktreeRecord":
+        def _opt(key: str) -> str | None:
+            return str(data[key]) if data.get(key) else None
+
         try:
             return cls(
                 run_id=str(data["run_id"]),
@@ -101,35 +87,15 @@ class WorktreeRecord:
                 base_ref=str(data.get("base_ref") or ""),
                 base_sha=str(data["base_sha"]),
                 git_common_dir=str(data["git_common_dir"]),
-                worktree_gitdir=(
-                    str(data["worktree_gitdir"])
-                    if data.get("worktree_gitdir")
-                    else None
-                ),
+                worktree_gitdir=_opt("worktree_gitdir"),
                 state=str(data.get("state") or "creating"),
                 created_at=float(data.get("created_at") or 0.0),
                 updated_at=float(data.get("updated_at") or 0.0),
-                head_sha=(
-                    str(data["head_sha"]) if data.get("head_sha") else None
-                ),
-                patch_status=(
-                    str(data["patch_status"])
-                    if data.get("patch_status")
-                    else None
-                ),
-                patch_path=(
-                    str(data["patch_path"]) if data.get("patch_path") else None
-                ),
-                patch_sha256=(
-                    str(data["patch_sha256"])
-                    if data.get("patch_sha256")
-                    else None
-                ),
-                exported_tree_oid=(
-                    str(data["exported_tree_oid"])
-                    if data.get("exported_tree_oid")
-                    else None
-                ),
+                head_sha=_opt("head_sha"),
+                patch_status=_opt("patch_status"),
+                patch_path=_opt("patch_path"),
+                patch_sha256=_opt("patch_sha256"),
+                exported_tree_oid=_opt("exported_tree_oid"),
                 changed_files=tuple(
                     str(item) for item in data.get("changed_files") or ()
                 ),
@@ -154,6 +120,35 @@ def worktree_mgmt_lock_path(git_common_dir: Path) -> Path:
     return Path.home() / ".rcoder" / ".worktree-locks" / f"{digest}.lock"
 
 
+def _git(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 120.0,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    full_env = (
+        clean_git_env() if env is None else {**clean_git_env(), **dict(env)}
+    )
+    kwargs = (
+        {"text": True, "encoding": "utf-8", "errors": "surrogateescape"}
+        if text
+        else {}
+    )
+    return subprocess.run(
+        ["git", "--no-optional-locks", *args],
+        cwd=cwd,
+        env=full_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+        timeout=timeout,
+        **kwargs,
+    )
+
+
 def _git_text(
     args: list[str],
     *,
@@ -161,23 +156,7 @@ def _git_text(
     env: Mapping[str, str] | None = None,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "--no-optional-locks", *args],
-        cwd=cwd,
-        env=(
-            clean_git_env()
-            if env is None
-            else {**clean_git_env(), **dict(env)}
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="surrogateescape",
-        check=False,
-        timeout=timeout,
-    )
+    return _git(args, cwd=cwd, env=env, timeout=timeout, text=True)
 
 
 def _git_bytes(
@@ -187,20 +166,7 @@ def _git_bytes(
     env: Mapping[str, str] | None = None,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["git", "--no-optional-locks", *args],
-        cwd=cwd,
-        env=(
-            clean_git_env()
-            if env is None
-            else {**clean_git_env(), **dict(env)}
-        ),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        timeout=timeout,
-    )
+    return _git(args, cwd=cwd, env=env, timeout=timeout, text=False)
 
 
 def _require_ok(
@@ -616,41 +582,13 @@ def verify_worktree_identity(
     expected_base_sha: str,
 ) -> WorktreeInspection:
     """Verify every identity binding and Git registration for a worktree."""
-    for name, value in (
-        ("expected_run_id", expected_run_id),
-        ("expected_store_root", expected_store_root),
-        ("expected_source_repo_root", expected_source_repo_root),
-        ("expected_base_sha", expected_base_sha),
-    ):
-        if value is None:
-            raise ValueError(f"{name} is required")
-    if not isinstance(expected_run_id, str) or not expected_run_id:
-        raise ValueError("expected_run_id is required")
-    if not isinstance(expected_base_sha, str) or not expected_base_sha:
-        raise ValueError("expected_base_sha is required")
-    source_repo_root = Path(expected_source_repo_root).expanduser().resolve()
-    topology = resolve_repo_topology(source_repo_root)
-    expected_path = (
-        Path(expected_store_root).expanduser().resolve()
-        / ".worktrees"
-        / f"{topology.repo_hash}-{expected_run_id}"
+    topology, expected_path = _assert_record_ownership(
+        record,
+        expected_run_id=expected_run_id,
+        expected_store_root=expected_store_root,
+        expected_source_repo_root=expected_source_repo_root,
+        expected_base_sha=expected_base_sha,
     )
-    if record.run_id != expected_run_id:
-        raise ValueError("Worktree record belongs to a different run")
-    if Path(record.path).expanduser() != expected_path:
-        raise ValueError("Worktree record path does not match this run")
-    if (
-        Path(record.source_repo_root).expanduser().resolve()
-        != source_repo_root
-    ):
-        raise ValueError("Worktree record source repository does not match")
-    if record.base_sha != expected_base_sha:
-        raise ValueError("Worktree record base SHA does not match")
-    if (
-        Path(record.git_common_dir).expanduser().resolve()
-        != topology.git_common_dir.resolve()
-    ):
-        raise ValueError("Worktree record common dir does not match")
     inspection, worktree_gitdir = _inspect_registered(
         expected_path, topology, expected_base_sha=expected_base_sha
     )
@@ -811,6 +749,43 @@ def cleanup_worktree(
         expected_source_repo_root=expected_source_repo_root,
         expected_base_sha=expected_base_sha,
     )
+    record_path = Path(worktree_file)
+
+    def _finish_removed(current: WorktreeRecord, **extra) -> dict:
+        updated = _write_record(record_path, replace(current, state="removed"))
+        return {
+            "state": updated.state,
+            "removed": True,
+            "already_removed": False,
+            **extra,
+        }
+
+    def _remove_registered(*, mark_removing: bool = False) -> dict:
+        inspection = verify_worktree_identity(
+            record,
+            expected_run_id=expected_run_id,
+            expected_store_root=expected_store_root,
+            expected_source_repo_root=expected_source_repo_root,
+            expected_base_sha=expected_base_sha,
+        )
+        _assert_change_protection(inspection, force=force, path=expected_path)
+        current = (
+            _write_record(record_path, replace(record, state="removing"))
+            if mark_removing
+            else record
+        )
+        _git_worktree_remove(
+            topology,
+            expected_path,
+            force_argument=force
+            and bool(inspection.dirty_files or inspection.has_new_commits),
+        )
+        return _finish_removed(
+            current,
+            head_sha=inspection.head_sha,
+            dirty_files=list(inspection.dirty_files),
+        )
+
     lock_path = worktree_mgmt_lock_path(topology.git_common_dir)
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lease(lock_path, wait=True, timeout_seconds=30.0):
@@ -829,127 +804,24 @@ def cleanup_worktree(
             raise ValueError(
                 "Worktree record is marked removed but resources still exist"
             )
-        if state == "removing":
+        if state in ("removing", "creating"):
             if not is_registered and not exists_on_disk:
-                updated = _write_record(
-                    Path(worktree_file), replace(record, state="removed")
-                )
-                return {
-                    "state": updated.state,
-                    "removed": True,
-                    "already_removed": False,
-                }
+                return _finish_removed(record)
             if is_registered:
-                inspection = verify_worktree_identity(
-                    record,
-                    expected_run_id=expected_run_id,
-                    expected_store_root=expected_store_root,
-                    expected_source_repo_root=expected_source_repo_root,
-                    expected_base_sha=expected_base_sha,
+                return _remove_registered()
+            if state == "removing":
+                raise ValueError(
+                    "Worktree directory exists on disk but is not registered in Git; refusing to delete it"
                 )
-                _assert_change_protection(
-                    inspection, force=force, path=expected_path
-                )
-                _git_worktree_remove(
-                    topology,
-                    expected_path,
-                    force_argument=force
-                    and bool(inspection.dirty_files or inspection.has_new_commits),
-                )
-                updated = _write_record(
-                    Path(worktree_file), replace(record, state="removed")
-                )
-                return {
-                    "state": updated.state,
-                    "removed": True,
-                    "already_removed": False,
-                    "head_sha": inspection.head_sha,
-                    "dirty_files": list(inspection.dirty_files),
-                }
-            raise ValueError(
-                "Worktree directory exists on disk but is not registered in Git; refusing to delete it"
-            )
-        if state == "creating":
-            if not is_registered and not exists_on_disk:
-                updated = _write_record(
-                    Path(worktree_file), replace(record, state="removed")
-                )
-                return {
-                    "state": updated.state,
-                    "removed": True,
-                    "already_removed": False,
-                }
-            if is_registered:
-                inspection = verify_worktree_identity(
-                    record,
-                    expected_run_id=expected_run_id,
-                    expected_store_root=expected_store_root,
-                    expected_source_repo_root=expected_source_repo_root,
-                    expected_base_sha=expected_base_sha,
-                )
-                _assert_change_protection(
-                    inspection, force=force, path=expected_path
-                )
-                _git_worktree_remove(
-                    topology,
-                    expected_path,
-                    force_argument=force
-                    and bool(inspection.dirty_files or inspection.has_new_commits),
-                )
-                updated = _write_record(
-                    Path(worktree_file), replace(record, state="removed")
-                )
-                return {
-                    "state": updated.state,
-                    "removed": True,
-                    "already_removed": False,
-                    "head_sha": inspection.head_sha,
-                    "dirty_files": list(inspection.dirty_files),
-                }
             if not force:
                 raise ValueError(
                     "Unregistered partial worktree exists; use --force to remove it"
                 )
             _scan_foreign_git_entries(expected_path, topology)
             shutil.rmtree(expected_path)
-            updated = _write_record(
-                Path(worktree_file), replace(record, state="removed")
-            )
-            return {
-                "state": updated.state,
-                "removed": True,
-                "already_removed": False,
-            }
+            return _finish_removed(record)
         if state == "ready":
-            inspection = verify_worktree_identity(
-                record,
-                expected_run_id=expected_run_id,
-                expected_store_root=expected_store_root,
-                expected_source_repo_root=expected_source_repo_root,
-                expected_base_sha=expected_base_sha,
-            )
-            _assert_change_protection(
-                inspection, force=force, path=expected_path
-            )
-            record = _write_record(
-                Path(worktree_file), replace(record, state="removing")
-            )
-            _git_worktree_remove(
-                topology,
-                expected_path,
-                force_argument=force
-                and bool(inspection.dirty_files or inspection.has_new_commits),
-            )
-            updated = _write_record(
-                Path(worktree_file), replace(record, state="removed")
-            )
-            return {
-                "state": updated.state,
-                "removed": True,
-                "already_removed": False,
-                "head_sha": inspection.head_sha,
-                "dirty_files": list(inspection.dirty_files),
-            }
+            return _remove_registered(mark_removing=True)
         raise ValueError(f"Unknown worktree state: {state!r}")
 
 
@@ -1069,6 +941,22 @@ def _temp_git_env(index_path: Path) -> dict[str, str]:
     return env
 
 
+def _find_submodule_entry(stdout: bytes) -> str | None:
+    for entry in stdout.split(b"\0"):
+        if not entry:
+            continue
+        header, _, path = os.fsdecode(entry).partition("\t")
+        fields = header.split()
+        if len(fields) >= 2 and fields[0] == "160000":
+            return f"Submodules are not supported by worktree patch export: {path}"
+        if path == ".gitmodules" or path.endswith("/.gitmodules"):
+            return (
+                "Submodule metadata (.gitmodules) is not supported by "
+                "worktree patch export"
+            )
+    return None
+
+
 def _scan_submodules(
     root: Path,
     base_sha: str,
@@ -1076,68 +964,28 @@ def _scan_submodules(
     extra_index: Path | None = None,
 ) -> str | None:
     """Return a warning when the worktree uses submodules or nested repos."""
-    trees = ["HEAD", base_sha]
-    seen: set[str] = set()
-    for treeish in trees:
-        if treeish in seen:
-            continue
-        seen.add(treeish)
+    for treeish in dict.fromkeys(("HEAD", base_sha)):
         result = _git_bytes(
             ["-C", str(root), "ls-tree", "-r", "-z", treeish],
             cwd=root,
         )
         if result.returncode != 0:
-            # A missing HEAD/base is handled elsewhere; still fail closed on
-            # an unexpected Git error while scanning.
             if treeish == "HEAD" and b"unknown revision" in result.stderr.lower():
                 continue
-            raise RuntimeError(
-                "Cannot scan worktree history for submodules: "
-                + result.stderr.decode("utf-8", errors="replace").strip()
-            )
-        for entry in result.stdout.split(b"\0"):
-            if not entry:
-                continue
-            decoded = os.fsdecode(entry)
-            header, _, path = decoded.partition("\t")
-            fields = header.split()
-            if len(fields) >= 2 and fields[0] == "160000":
-                return (
-                    "Submodules are not supported by worktree patch export: "
-                    f"{path}"
-                )
-            if path == ".gitmodules" or path.endswith("/.gitmodules"):
-                return (
-                    "Submodule metadata (.gitmodules) is not supported by "
-                    "worktree patch export"
-                )
+            _require_ok(result, "Cannot scan worktree history for submodules")
+        if warning := _find_submodule_entry(result.stdout):
+            return warning
     index_env = _temp_git_env(extra_index) if extra_index is not None else None
-    index_result = _git_bytes(
-        ["-C", str(root), "ls-files", "--stage", "-z"],
-        cwd=root,
-        env=index_env,
+    index_result = _require_ok(
+        _git_bytes(
+            ["-C", str(root), "ls-files", "--stage", "-z"],
+            cwd=root,
+            env=index_env,
+        ),
+        "Cannot scan worktree index for submodules",
     )
-    if index_result.returncode != 0:
-        raise RuntimeError(
-            "Cannot scan worktree index for submodules: "
-            + index_result.stderr.decode("utf-8", errors="replace").strip()
-        )
-    for entry in index_result.stdout.split(b"\0"):
-        if not entry:
-            continue
-        decoded = os.fsdecode(entry)
-        header, _, path = decoded.partition("\t")
-        fields = header.split()
-        if len(fields) >= 2 and fields[0] == "160000":
-            return (
-                "Submodules are not supported by worktree patch export: "
-                f"{path}"
-            )
-        if path == ".gitmodules" or path.endswith("/.gitmodules"):
-            return (
-                "Submodule metadata (.gitmodules) is not supported by "
-                "worktree patch export"
-            )
+    if warning := _find_submodule_entry(index_result.stdout):
+        return warning
     if (root / ".gitmodules").exists():
         return (
             "Submodule metadata (.gitmodules) is not supported by "
@@ -1166,6 +1014,20 @@ def _scan_submodules(
     return None
 
 
+def _patch_result(patch_status: str, **overrides) -> dict:
+    return {
+        "patch_status": patch_status,
+        "patch_path": None,
+        "patch_sha256": None,
+        "exported_tree_oid": None,
+        "patch_warning": None,
+        "patch_error": None,
+        "changed_files": [],
+        "diff_stat": "",
+        **overrides,
+    }
+
+
 def export_worktree_patch(
     record: WorktreeRecord, *, patch_path: Path
 ) -> dict:
@@ -1176,35 +1038,19 @@ def export_worktree_patch(
     if is_symlink_or_junction(root):
         raise RuntimeError("Worktree path must not be a symlink or junction")
     base_sha = record.base_sha
-    warning = _scan_submodules(root, base_sha)
-    if warning is not None:
-        return {
-            "patch_status": "unsupported_submodules",
-            "patch_path": None,
-            "patch_sha256": None,
-            "exported_tree_oid": None,
-            "patch_warning": warning,
-            "patch_error": None,
-            "changed_files": [],
-            "diff_stat": "",
-        }
-    base_tree_result = _require_ok(
-        _git_text(
-            ["-C", str(root), "rev-parse", f"{base_sha}^{{tree}}"],
+    if warning := _scan_submodules(root, base_sha):
+        return _patch_result("unsupported_submodules", patch_warning=warning)
+    base_tree_oid = _require_ok(
+        _git_text(["-C", str(root), "rev-parse", f"{base_sha}^{{tree}}"], cwd=root),
+        "git rev-parse base tree",
+    ).stdout.strip()
+    tracked_rcoder_result = _require_ok(
+        _git_bytes(
+            ["-C", str(root), "ls-tree", "-r", "-z", "--name-only", base_sha, "--", ".rcoder"],
             cwd=root,
         ),
-        "git rev-parse base tree",
+        "Cannot inspect tracked .rcoder files",
     )
-    base_tree_oid = base_tree_result.stdout.strip()
-    tracked_rcoder_result = _git_bytes(
-        ["-C", str(root), "ls-tree", "-r", "-z", "--name-only", base_sha, "--", ".rcoder"],
-        cwd=root,
-    )
-    if tracked_rcoder_result.returncode != 0:
-        raise RuntimeError(
-            "Cannot inspect tracked .rcoder files: "
-            + tracked_rcoder_result.stderr.decode("utf-8", errors="replace").strip()
-        )
     tracked_rcoder = [
         os.fsdecode(entry)
         for entry in tracked_rcoder_result.stdout.split(b"\0")
@@ -1213,31 +1059,21 @@ def export_worktree_patch(
     with tempfile.TemporaryDirectory(prefix="rcoder-exec-index-") as temp:
         temp_dir = Path(temp)
         index_one = temp_dir / "index-one"
-        index_two = temp_dir / "index-two"
         env_one = _temp_git_env(index_one)
-        env_two = _temp_git_env(index_two)
+        env_two = _temp_git_env(temp_dir / "index-two")
+        _require_ok(
+            _git_text(["-C", str(root), "read-tree", base_sha], cwd=root, env=env_one),
+            "git read-tree into export index",
+        )
         _require_ok(
             _git_text(
-                ["-C", str(root), "read-tree", base_sha],
+                ["-C", str(root), "add", "-A", "--", ".", ":!.rcoder"],
                 cwd=root,
                 env=env_one,
             ),
-            "git read-tree into export index",
+            "git add into export index",
         )
         if tracked_rcoder:
-            add_args = [
-                "-C",
-                str(root),
-                "add",
-                "-A",
-                "--",
-                ".",
-                ":!.rcoder",
-            ]
-            _require_ok(
-                _git_text(add_args, cwd=root, env=env_one),
-                "git add into export index",
-            )
             _require_ok(
                 _git_text(
                     ["-C", str(root), "add", "-A", "--", *tracked_rcoder],
@@ -1246,161 +1082,89 @@ def export_worktree_patch(
                 ),
                 "git add tracked .rcoder files into export index",
             )
-        else:
-            _require_ok(
-                _git_text(
-                    ["-C", str(root), "add", "-A", "--", ".", ":!.rcoder"],
-                    cwd=root,
-                    env=env_one,
-                ),
-                "git add into export index",
+        if index_warning := _scan_submodules(root, base_sha, extra_index=index_one):
+            return _patch_result(
+                "unsupported_submodules", patch_warning=index_warning
             )
-        index_warning = _scan_submodules(
-            root, base_sha, extra_index=index_one
-        )
-        if index_warning is not None:
-            return {
-                "patch_status": "unsupported_submodules",
-                "patch_path": None,
-                "patch_sha256": None,
-                "exported_tree_oid": None,
-                "patch_warning": index_warning,
-                "patch_error": None,
-                "changed_files": [],
-                "diff_stat": "",
-            }
-        tree_one_result = _require_ok(
-            _git_text(
-                ["-C", str(root), "write-tree"], cwd=root, env=env_one
-            ),
+        tree_oid_one = _require_ok(
+            _git_text(["-C", str(root), "write-tree"], cwd=root, env=env_one),
             "git write-tree for export index",
-        )
-        tree_oid_one = tree_one_result.stdout.strip()
+        ).stdout.strip()
+        if tree_oid_one == base_tree_oid:
+            return _patch_result("empty", exported_tree_oid=tree_oid_one)
         changed_result = _git_bytes(
-            [
-                "-C",
-                str(root),
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                base_sha,
-            ],
+            ["-C", str(root), "diff", "--cached", "--name-only", "-z", base_sha],
             cwd=root,
             env=env_one,
         )
-        changed_files = (
-            [
-                os.fsdecode(entry)
-                for entry in changed_result.stdout.split(b"\0")
-                if entry
-            ]
-            if changed_result.returncode == 0
-            else []
+        changed_files = sorted(
+            os.fsdecode(entry)
+            for entry in (
+                changed_result.stdout.split(b"\0")
+                if changed_result.returncode == 0
+                else ()
+            )
+            if entry
         )
         stat_result = _git_text(
             ["-C", str(root), "diff", "--cached", "--stat", base_sha],
             cwd=root,
             env=env_one,
         )
-        diff_stat = (
-            stat_result.stdout.strip() if stat_result.returncode == 0 else ""
+        diff_stat = stat_result.stdout.strip() if stat_result.returncode == 0 else ""
+        diff_result = _require_ok(
+            _git_bytes(
+                [
+                    "-C",
+                    str(root),
+                    "diff",
+                    "--cached",
+                    "--binary",
+                    "--full-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    base_sha,
+                ],
+                cwd=root,
+                env=env_one,
+            ),
+            "Cannot export worktree patch",
         )
-        if tree_oid_one == base_tree_oid:
-            return {
-                "patch_status": "empty",
-                "patch_path": None,
-                "patch_sha256": None,
-                "exported_tree_oid": tree_oid_one,
-                "patch_warning": None,
-                "patch_error": None,
-                "changed_files": [],
-                "diff_stat": "",
-            }
-        diff_result = _git_bytes(
-            [
-                "-C",
-                str(root),
-                "diff",
-                "--cached",
-                "--binary",
-                "--full-index",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                base_sha,
-            ],
-            cwd=root,
-            env=env_one,
-        )
-        if diff_result.returncode != 0:
-            raise RuntimeError(
-                "Cannot export worktree patch: "
-                + diff_result.stderr.decode("utf-8", errors="replace").strip()
-            )
         patch_bytes = diff_result.stdout
         patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
         _atomic_write_bytes(patch_path, patch_bytes)
         _require_ok(
-            _git_text(
-                ["-C", str(root), "read-tree", base_sha],
-                cwd=root,
-                env=env_two,
-            ),
+            _git_text(["-C", str(root), "read-tree", base_sha], cwd=root, env=env_two),
             "git read-tree into verification index",
         )
+        base_meta = {
+            "patch_path": str(patch_path),
+            "patch_sha256": patch_sha256,
+            "exported_tree_oid": tree_oid_one,
+            "changed_files": changed_files,
+            "diff_stat": diff_stat,
+        }
         apply_result = _git_text(
-            [
-                "-C",
-                str(root),
-                "apply",
-                "--cached",
-                str(patch_path),
-            ],
+            ["-C", str(root), "apply", "--cached", str(patch_path)],
             cwd=root,
             env=env_two,
         )
         if apply_result.returncode != 0:
-            return {
-                "patch_status": "check_failed",
-                "patch_path": str(patch_path),
-                "patch_sha256": patch_sha256,
-                "exported_tree_oid": tree_oid_one,
-                "patch_warning": None,
-                "patch_error": (
-                    "git apply --cached failed: " + apply_result.stderr.strip()
-                ),
-                "changed_files": sorted(changed_files),
-                "diff_stat": diff_stat,
-            }
-        tree_two_result = _require_ok(
-            _git_text(
-                ["-C", str(root), "write-tree"], cwd=root, env=env_two
-            ),
+            return _patch_result(
+                "check_failed",
+                **base_meta,
+                patch_error="git apply --cached failed: "
+                + apply_result.stderr.strip(),
+            )
+        tree_oid_two = _require_ok(
+            _git_text(["-C", str(root), "write-tree"], cwd=root, env=env_two),
             "git write-tree for verification index",
-        )
-        tree_oid_two = tree_two_result.stdout.strip()
+        ).stdout.strip()
         if tree_oid_two != tree_oid_one:
-            return {
-                "patch_status": "check_failed",
-                "patch_path": str(patch_path),
-                "patch_sha256": patch_sha256,
-                "exported_tree_oid": tree_oid_one,
-                "patch_warning": None,
-                "patch_error": (
-                    "Patch verification tree mismatch: "
-                    f"{tree_oid_one} != {tree_oid_two}"
-                ),
-                "changed_files": sorted(changed_files),
-                "diff_stat": diff_stat,
-            }
-        return {
-            "patch_status": "verified",
-            "patch_path": str(patch_path),
-            "patch_sha256": patch_sha256,
-            "exported_tree_oid": tree_oid_one,
-            "patch_warning": None,
-            "patch_error": None,
-            "changed_files": sorted(changed_files),
-            "diff_stat": diff_stat,
-        }
+            return _patch_result(
+                "check_failed",
+                **base_meta,
+                patch_error=f"Patch verification tree mismatch: {tree_oid_one} != {tree_oid_two}",
+            )
+        return _patch_result("verified", **base_meta)
