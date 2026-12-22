@@ -23,9 +23,15 @@ class ConfigLoader(ConfigParser):
     GLOBAL_CONFIG_PATH = paths.get_user_config_dir() / "config.yaml"
     WORKSPACE_CONFIG_PATH = paths.WORKSPACE_CONFIG_PATH
 
-    def __init__(self, config_path: Optional[Path] = None):
+    def __init__(
+        self,
+        config_path: Optional[Path] = None,
+        *,
+        workspace_config_path: Optional[Path] = None,
+    ):
         super().__init__()
         self.config_path = config_path
+        self.workspace_config_path = workspace_config_path
 
     def _load_yaml(self, path: Path) -> dict:
         """Distinguish missing files from invalid configuration; never erase errors."""
@@ -45,8 +51,13 @@ class ConfigLoader(ConfigParser):
 
     def load(self) -> Config:
         """Read and validate the same layered configuration as CLI and editor checks."""
+        workspace_path = (
+            self.workspace_config_path
+            if self.workspace_config_path is not None
+            else self.WORKSPACE_CONFIG_PATH
+        )
         layers = [(name, self._load_yaml(path)) for name, path in (
-            ("user", self.GLOBAL_CONFIG_PATH), ("workspace", self.WORKSPACE_CONFIG_PATH),
+            ("user", self.GLOBAL_CONFIG_PATH), ("workspace", workspace_path),
             *([("explicit", self.config_path)] if self.config_path else []),
         )]
         config, issues = resolve_layers(layers)
@@ -57,7 +68,12 @@ class ConfigLoader(ConfigParser):
         return config
 
     @classmethod
-    def from_path(cls, path: Optional[Path] = None) -> Config:
+    def from_path(
+        cls,
+        path: Optional[Path] = None,
+        *,
+        workspace_config_path: Optional[Path] = None,
+    ) -> Config:
         """Convenience method to load config from a path."""
-        loader = cls(path)
+        loader = cls(path, workspace_config_path=workspace_config_path)
         return loader.load()

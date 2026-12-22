@@ -172,6 +172,7 @@ class TransportPoolMixin(LspStatusMixin):
                 reason,
                 returncode,
             ),
+            env=getattr(self, "_env", None),
         )
 
         failure_phase = "spawn"
@@ -877,6 +878,7 @@ class TransportPoolMixin(LspStatusMixin):
             lang,
             root,
             typescript_mode=self._config.typescript_mode,
+            env=getattr(self, "_env", None),
         )
         override = self._config.get_override(lang.name.lower())
         if override is None:

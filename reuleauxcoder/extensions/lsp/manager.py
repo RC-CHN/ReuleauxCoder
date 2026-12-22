@@ -10,7 +10,7 @@ import shutil
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
@@ -113,9 +113,11 @@ class LspManager(TransportPoolMixin, DiagnosticsStoreMixin):
         *,
         ui_bus: Any = None,
         runtime_event_sink: Callable[[RuntimeEvent], None] | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._config = config
         self._workspace_cwd = workspace_cwd
+        self._env = dict(env) if env is not None else None
         self.ui_bus = ui_bus
         self._runtime_event_sink = runtime_event_sink
         self.performance_monitor: RuntimePerformanceMonitor | None = None
@@ -135,7 +137,15 @@ class LspManager(TransportPoolMixin, DiagnosticsStoreMixin):
         self._availability: dict[LanguageId, bool] = {}
         self._negative_availability_until: dict[AvailabilityCacheKey, float] = {}
         self._availability_clock: Callable[[], float] = time.monotonic
-        self._command_lookup: Callable[[str], str | None] = shutil.which
+        if self._env is not None and self._env.get("PATH"):
+            path_value = self._env["PATH"]
+
+            def _lookup(command: str) -> str | None:
+                return shutil.which(command, path=path_value)
+
+            self._command_lookup: Callable[[str], str | None] = _lookup
+        else:
+            self._command_lookup = shutil.which
         self._availability_metrics: dict[str, int] = {
             "lookups": 0,
             "available": 0,

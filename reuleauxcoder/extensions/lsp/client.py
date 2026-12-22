@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -70,10 +70,12 @@ class LspClient:
         workspace_root: Path,
         *,
         on_unexpected_exit: Callable[[LspClient, str, int | None], None] | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self._language_id = language_id
         self._language_id_string = get_language_id_string(language_id)
         self._workspace_root = workspace_root
+        self._env = dict(env) if env is not None else None
         self._process: asyncio.subprocess.Process | None = None
         self._on_unexpected_exit = on_unexpected_exit
         self._closing = False
@@ -164,6 +166,8 @@ class LspClient:
                 process_options = {"creationflags": _CREATE_NEW_PROCESS_GROUP}
             else:
                 process_options = {"start_new_session": True}
+            if self._env is not None:
+                process_options["env"] = dict(self._env)
             self._process = await asyncio.create_subprocess_exec(
                 *full_args,
                 stdin=asyncio.subprocess.PIPE,

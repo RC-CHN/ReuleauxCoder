@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 from dataclasses import dataclass
+from collections.abc import Mapping
 import json
 import shutil
 
@@ -146,6 +147,7 @@ def resolve_server_launch(
     workspace_root: Path,
     *,
     typescript_mode: str = "auto",
+    env: Mapping[str, str] | None = None,
 ) -> LspServerLaunch:
     """Select native TS7 LSP or the maintained TS6 compatibility adapter."""
     command, args = get_server_command(lang)
@@ -154,12 +156,13 @@ def resolve_server_launch(
     if typescript_mode not in {"auto", "native", "legacy"}:
         raise ValueError(f"Unsupported TypeScript LSP mode: {typescript_mode}")
 
+    search_path = env.get("PATH") if env is not None else None
     installed = _workspace_typescript(workspace_root)
     if typescript_mode == "native" or (
         typescript_mode == "auto" and installed is not None and installed[0] >= 7
     ):
         if installed is not None and installed[0] >= 7:
-            node = shutil.which("node") or "node"
+            node = shutil.which("node", path=search_path) or "node"
             return LspServerLaunch(
                 node,
                 (str(installed[1] / "bin" / "tsc"), "--lsp", "--stdio"),
@@ -187,7 +190,9 @@ def resolve_server_launch(
             legacy_args,
             {
                 "tsserver": {
-                    "path": tsserver_path or shutil.which("tsserver") or "tsserver"
+                    "path": tsserver_path
+                    or shutil.which("tsserver", path=search_path)
+                    or "tsserver"
                 }
             },
             implementation="typescript-legacy",

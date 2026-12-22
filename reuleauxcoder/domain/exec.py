@@ -127,11 +127,35 @@ class ExecSpec:
     max_no_progress_turns: int | None = None
     protect: tuple[str, ...] = ()
     no_commit: bool = False
+    worktree: bool = False
+    worktree_base: str | None = None
+    worktree_base_sha: str | None = None
 
     def __post_init__(self):
         if type(self.version) is not int or self.version != 1:
             raise ValueError("Unsupported exec specification version")
         policy = get_execution_policy(self.policy)
+        if not isinstance(self.worktree, bool):
+            raise ValueError("worktree must be a boolean")
+        if self.worktree:
+            if policy.name != "workspace-auto":
+                raise ValueError("--worktree requires --policy workspace-auto")
+            if self.ephemeral or self.review_mode is not None:
+                raise ValueError("--worktree does not permit --ephemeral or review")
+            if self.worktree_base is not None and (
+                not isinstance(self.worktree_base, str)
+                or not self.worktree_base.strip()
+            ):
+                raise ValueError("--worktree-base requires a nonempty ref")
+            if not isinstance(self.worktree_base_sha, str) or not re.fullmatch(
+                r"[0-9a-f]{40}|[0-9a-f]{64}", self.worktree_base_sha
+            ):
+                raise ValueError(
+                    "worktree_base_sha must be a lowercase 40- or 64-digit commit OID"
+                )
+        else:
+            if self.worktree_base is not None or self.worktree_base_sha is not None:
+                raise ValueError("worktree_base requires --worktree")
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise ValueError("Task instructions are required")
         if not isinstance(self.objective, str) or len(self.objective) > 4000:

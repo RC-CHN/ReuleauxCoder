@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,6 +27,7 @@ class ExecutionContext:
     execution_target: str = "local"
     remote_stream_handler: object | None = None
     cancellation_event: CancellationSignal | None = None
+    env: Mapping[str, str] | None = None
 
 
 class ToolBackend:
@@ -141,5 +143,6 @@ class LocalToolBackend(ToolBackend):
         super().__init__(
             effective_context,
             workspace=workspace or LocalWorkspacePort(root, cwd=cwd),
-            process=process or LocalProcessPort(),
+            process=process
+            or LocalProcessPort(default_env=effective_context.env),
         )
