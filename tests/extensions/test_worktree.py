@@ -678,17 +678,21 @@ def test_export_patch_variants_and_untouched_real_index(tmp_path, repo):
     assert (clone / "moved.txt").exists()
 
 
+@pytest.mark.parametrize("ignore_rcoder", [False, True])
 def test_export_excludes_untracked_rcoder_and_keeps_tracked_files(
-    tmp_path, repo
+    tmp_path, repo, ignore_rcoder
 ):
+    if ignore_rcoder:
+        (repo / ".gitignore").write_text(".rcoder/\n")
     (repo / ".rcoder").mkdir()
     (repo / ".rcoder" / "keep.txt").write_text("keep\n")
+    git(repo, "add", "-f", ".rcoder/keep.txt")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "tracked rcoder")
     _, _, _, _, paths, record = create_run(tmp_path, repo)
     root = Path(record.path)
     (root / ".rcoder" / "keep.txt").write_text("keep changed\n")
-    untracked_content = "unique untracked rcoder content\n"
+    untracked_content = f"unique untracked rcoder content {ignore_rcoder}\n"
     (root / ".rcoder" / "untracked.txt").write_text(untracked_content)
 
     result = export_worktree_patch(record, patch_path=paths.patch_file)

@@ -1065,15 +1065,23 @@ def export_worktree_patch(
             _git_text(["-C", str(root), "read-tree", base_sha], cwd=root, env=env_one),
             "git read-tree into export index",
         )
-        _require_ok(
+        rcoder_ignored = (
             _git_text(
-                ["-C", str(root), "add", "-A", "--", ".", ":!.rcoder"],
+                ["-C", str(root), "check-ignore", "-q", "--no-index", ".rcoder"],
                 cwd=root,
-                env=env_one,
-            ),
+            ).returncode
+            == 0
+        )
+        add_args = (
+            ["-C", str(root), "add", "-A", "--", "."]
+            if rcoder_ignored
+            else ["-C", str(root), "add", "-A", "--", ".", ":!.rcoder"]
+        )
+        _require_ok(
+            _git_text(add_args, cwd=root, env=env_one),
             "git add into export index",
         )
-        if tracked_rcoder:
+        if tracked_rcoder and not rcoder_ignored:
             _require_ok(
                 _git_text(
                     ["-C", str(root), "add", "-A", "--", *tracked_rcoder],
