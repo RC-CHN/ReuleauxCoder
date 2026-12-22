@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import time
-from typing import cast
+from collections.abc import Mapping
+from typing import Any, cast
 
 from reuleauxcoder.domain.agent.tool_outcome import ToolErrorKind, ToolOutcome
 from reuleauxcoder.domain.process import (
@@ -147,19 +148,23 @@ class ShellSessionTool(_BoundProcessTool):
                 code="process_manager_unavailable",
             )
         agent_id, owner_session_id, generation, _ = self._identity()
-        consumer = self._consumer()
+        access: dict[str, Any] = {
+            "consumer": self._consumer(),
+            "agent_id": agent_id,
+            "owner_session_id": owner_session_id,
+            "session_generation": generation,
+        }
         started = time.monotonic()
         try:
             if action == "poll":
-                snapshot, cancelled = self._poll_cancellable(
-                    manager,
+                cancellation = self.backend.current_cancellation_signal()
+                snapshot = manager.poll(
                     session_id,
-                    consumer=consumer,
-                    agent_id=agent_id,
-                    owner_session_id=owner_session_id,
-                    generation=generation,
+                    **access,
                     wait_ms=(_DEFAULT_POLL_WAIT_MS if wait_ms is None else wait_ms),
+                    cancellation=cancellation,
                 )
+                cancelled = cancellation is not None and cancellation.is_set()
                 return _outcome_from_snapshot(
                     snapshot,
                     duration=time.monotonic() - started,
@@ -174,31 +179,11 @@ class ShellSessionTool(_BoundProcessTool):
                 )
             if action == "write":
                 assert chars is not None
-                snapshot = manager.write(
-                    session_id,
-                    chars,
-                    consumer=consumer,
-                    agent_id=agent_id,
-                    owner_session_id=owner_session_id,
-                    session_generation=generation,
-                )
+                snapshot = manager.write(session_id, chars, **access)
             elif action == "interrupt":
-                snapshot = manager.interrupt(
-                    session_id,
-                    consumer=consumer,
-                    agent_id=agent_id,
-                    owner_session_id=owner_session_id,
-                    session_generation=generation,
-                )
+                snapshot = manager.interrupt(session_id, **access)
             else:
-                snapshot = manager.terminate(
-                    session_id,
-                    consumer=consumer,
-                    agent_id=agent_id,
-                    owner_session_id=owner_session_id,
-                    session_generation=generation,
-                    reason="terminated",
-                )
+                snapshot = manager.terminate(session_id, **access, reason="terminated")
             return _outcome_from_snapshot(
                 snapshot,
                 duration=time.monotonic() - started,
@@ -212,14 +197,7 @@ class ShellSessionTool(_BoundProcessTool):
                 duration=time.monotonic() - started,
             )
         except (ProcessOperationUnsupported, ProcessCapacityError) as error:
-            snapshot = self._latest_snapshot_after_error(
-                manager,
-                session_id,
-                consumer=consumer,
-                agent_id=agent_id,
-                owner_session_id=owner_session_id,
-                generation=generation,
-            )
+            snapshot = self._latest_snapshot_after_error(manager, session_id, access)
             if snapshot is None:
                 return _boundary_failure(
                     str(error),
@@ -233,14 +211,7 @@ class ShellSessionTool(_BoundProcessTool):
                 operation_executed=False,
             )
         except Exception as error:
-            snapshot = self._latest_snapshot_after_error(
-                manager,
-                session_id,
-                consumer=consumer,
-                agent_id=agent_id,
-                owner_session_id=owner_session_id,
-                generation=generation,
-            )
+            snapshot = self._latest_snapshot_after_error(manager, session_id, access)
             if snapshot is not None:
                 return _outcome_from_snapshot(
                     snapshot,
@@ -313,47 +284,14 @@ class ShellSessionTool(_BoundProcessTool):
             )
         return None
 
-    def _poll_cancellable(
-        self,
-        manager: ProcessManager,
-        session_id: str,
-        *,
-        consumer: str,
-        agent_id: str,
-        owner_session_id: str | None,
-        generation: int,
-        wait_ms: int,
-    ) -> tuple[ProcessSnapshot, bool]:
-        cancellation = self.backend.current_cancellation_signal()
-        snapshot = manager.poll(
-            session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=generation,
-            wait_ms=wait_ms,
-            cancellation=cancellation,
-        )
-        return snapshot, cancellation is not None and cancellation.is_set()
-
     @staticmethod
     def _latest_snapshot_after_error(
         manager: ProcessManager,
         session_id: str,
-        *,
-        consumer: str,
-        agent_id: str,
-        owner_session_id: str | None,
-        generation: int,
+        access: Mapping[str, Any],
     ) -> ProcessSnapshot | None:
+        """Read without blocking after an operation whose result is unconfirmed."""
         try:
-            return manager.poll(
-                session_id,
-                consumer=consumer,
-                agent_id=agent_id,
-                owner_session_id=owner_session_id,
-                session_generation=generation,
-                wait_ms=0,
-            )
+            return manager.poll(session_id, **access, wait_ms=0)
         except Exception:
             return None

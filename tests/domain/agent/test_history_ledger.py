@@ -190,9 +190,9 @@ def test_structured_tool_lifecycle_is_persisted_as_runtime_truth() -> None:
 def test_request_audit_keeps_overlay_out_of_replay_items() -> None:
     agent = Agent(llm=_LLM(), tools=[])
     agent._append_message({"role": "user", "content": "do work"}, source="user_input")
-    request_messages = agent._loop._full_messages()
+    request_messages = agent._loop._projection._full_messages()
 
-    agent._loop._record_request_envelopes(request_messages, [])
+    agent._loop._projection._record_request_envelopes(request_messages, [])
 
     replay = agent.replay_envelope
     assert replay is not None and replay.validate()
@@ -211,7 +211,7 @@ def test_request_audit_keeps_overlay_out_of_replay_items() -> None:
 
 def test_request_audit_hashes_exact_dispatched_payload() -> None:
     agent = Agent(llm=_LLM(), tools=[])
-    messages = agent._loop._full_messages()
+    messages = agent._loop._projection._full_messages()
     payload = {
         "model": "hook-selected-model",
         "messages": messages,
@@ -221,7 +221,7 @@ def test_request_audit_hashes_exact_dispatched_payload() -> None:
         "stream_options": {"include_usage": True},
     }
 
-    agent._loop._record_request_envelopes(
+    agent._loop._projection._record_request_envelopes(
         messages,
         [],
         request_settings={
@@ -267,20 +267,20 @@ def test_resume_restores_committed_history_and_cache_watermarks() -> None:
     assert agent.messages[0]["content"] == "restored"
     assert agent.context.history_version == 7
     assert agent.context.cache_epoch == 3
-    assert agent._restored_replay_envelope is replay
+    assert agent.request_projection_state.restored_replay is replay
 
 
 def test_legacy_event_migration_preserves_longest_resume_request_prefix(
     tmp_path: Path,
 ) -> None:
     original_agent = Agent(llm=_LLM(), tools=[])
-    system = original_agent._loop._full_messages()[0]
+    system = original_agent._loop._projection._full_messages()[0]
     items = [
         {"role": "user", "content": "first question"},
         {"role": "assistant", "content": "first answer"},
         {"role": "user", "content": "continue from here"},
     ]
-    settings = original_agent._loop._wire_settings()
+    settings = original_agent._loop._projection._wire_settings()
     replay = ReplayEnvelope.create(
         session_id="session-prefix",
         cache_epoch=4,
@@ -317,7 +317,7 @@ def test_legacy_event_migration_preserves_longest_resume_request_prefix(
     assert loaded is not None and loaded.replay_envelope is not None
     resumed_agent = Agent(llm=_LLM(), tools=[])
     resumed_agent.restore_history_runtime(loaded)
-    next_request = resumed_agent._loop._full_messages()
+    next_request = resumed_agent._loop._projection._full_messages()
     previous_stable_prefix = [dict(system), *items]
     matched = 0
     for previous, current in zip(previous_stable_prefix, next_request):
@@ -356,14 +356,14 @@ def test_resume_migrates_legacy_system_prefix_once() -> None:
     )
     agent.restore_history_runtime(session)
 
-    first = agent._loop._full_messages()
-    second = agent._loop._full_messages()
+    first = agent._loop._projection._full_messages()
+    second = agent._loop._projection._full_messages()
 
     assert first[0]["role"] == "system"
     assert "# Runtime Context Protocol" in first[0]["content"]
     assert first[1] == {"role": "user", "content": "restored user message"}
     assert second[0] == first[0]
-    assert agent._restored_replay_envelope is None
+    assert agent.request_projection_state.restored_replay is None
     assert agent.context.history_version == 8
     assert agent.context.cache_epoch == 4
     migrations = [
@@ -376,7 +376,7 @@ def test_resume_migrates_legacy_system_prefix_once() -> None:
 
 def test_resume_does_not_emit_false_update_for_matching_configured_settings() -> None:
     agent = Agent(llm=_LLM(), tools=[])
-    current_system = agent._loop._full_messages()[0]
+    current_system = agent._loop._projection._full_messages()[0]
     replay = ReplayEnvelope.create(
         session_id="session",
         cache_epoch=0,
@@ -385,7 +385,7 @@ def test_resume_does_not_emit_false_update_for_matching_configured_settings() ->
         provider_family="openai-compatible",
         request_mode="chat-completions",
         request_settings={
-            "configured": agent._loop._wire_settings(),
+            "configured": agent._loop._projection._wire_settings(),
             "dispatched": {"stream": True},
         },
         instructions=[current_system],
@@ -404,7 +404,7 @@ def test_resume_does_not_emit_false_update_for_matching_configured_settings() ->
         )
     )
 
-    messages = agent._loop._full_messages()
+    messages = agent._loop._projection._full_messages()
 
     assert messages[0] == current_system
     assert not any(
@@ -715,9 +715,9 @@ def test_execution_overlay_injects_plan_as_escaped_ephemeral_data() -> None:
     )
     agent._append_message({"role": "user", "content": "work"}, source="user")
 
-    messages = agent._loop._full_messages()
+    messages = agent._loop._projection._full_messages()
     overlay = messages[-1]
-    agent._loop._record_request_envelopes(messages, [])
+    agent._loop._projection._record_request_envelopes(messages, [])
 
     assert overlay["role"] == "user"
     assert 'plan_revision="1"' in overlay["content"]

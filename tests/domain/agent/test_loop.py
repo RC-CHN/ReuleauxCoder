@@ -76,16 +76,16 @@ def test_runtime_environment_tracks_the_selected_execution_shell() -> None:
     tool.shell_environment = "Fish / WSL Ubuntu / /usr/bin/fish"
     agent.get_active_tools = lambda: [tool]
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
-    assert tool.shell_environment in loop._full_messages()[-1]["content"]
+    assert tool.shell_environment in loop._projection._full_messages()[-1]["content"]
     tool.shell_environment = "PowerShell / Windows / C:/pwsh.exe"
-    assert tool.shell_environment in loop._full_messages()[-1]["content"]
+    assert tool.shell_environment in loop._projection._full_messages()[-1]["content"]
 
 
 def test_agent_loop_appends_ephemeral_runtime_context_at_tail() -> None:
     agent = _AgentStub()
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    messages = loop._full_messages()
+    messages = loop._projection._full_messages()
 
     assert messages[0]["role"] == "system"
     assert "# Tools" in messages[0]["content"]
@@ -129,7 +129,7 @@ def test_runtime_tail_exposes_safe_session_restore_issues_to_model() -> None:
     )
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert '"session_restore":{"status":"degraded"' in content
     assert '"phase":"history_decode"' in content
@@ -164,8 +164,8 @@ def test_runtime_tail_exposes_non_consuming_content_free_runtime_incidents() -> 
     )
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    first = loop._full_messages()[-1]["content"]
-    second = loop._full_messages()[-1]["content"]
+    first = loop._projection._full_messages()[-1]["content"]
+    second = loop._projection._full_messages()[-1]["content"]
 
     assert '"runtime_incidents":{"status":"degraded"' in first
     assert '"phase":"ui_subscriber"' in first
@@ -186,7 +186,7 @@ def test_runtime_tail_isolates_runtime_incident_snapshot_base_exception() -> Non
 
     loop = AgentLoop(BrokenSnapshotAgent(), prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert '"phase":"runtime_issue_snapshot"' in content
     assert '"error_type":"GeneratorExit"' in content
@@ -204,7 +204,7 @@ def test_runtime_tail_snapshot_keyboard_interrupt_propagates() -> None:
     )
 
     with pytest.raises(KeyboardInterrupt):
-        loop._full_messages()
+        loop._projection._full_messages()
 
 
 def test_runtime_tail_reports_directory_listing_base_exception(monkeypatch) -> None:
@@ -217,7 +217,7 @@ def test_runtime_tail_reports_directory_listing_base_exception(monkeypatch) -> N
         ),
     )
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert '"phase":"runtime_context"' in content
     assert '"error_type":"GeneratorExit"' in content
@@ -236,7 +236,7 @@ def test_runtime_tail_directory_listing_keyboard_interrupt_propagates(
     )
 
     with pytest.raises(KeyboardInterrupt):
-        loop._full_messages()
+        loop._projection._full_messages()
 
 
 def test_runtime_tail_reports_working_directory_base_exception(monkeypatch) -> None:
@@ -246,7 +246,7 @@ def test_runtime_tail_reports_working_directory_base_exception(monkeypatch) -> N
         lambda: (_ for _ in ()).throw(SystemExit("cwd-secret")),
     )
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert '"working_directory":null' in content
     assert '"ref":"working_directory"' in content
@@ -264,7 +264,7 @@ def test_runtime_tail_working_directory_keyboard_interrupt_propagates(
     )
 
     with pytest.raises(KeyboardInterrupt):
-        loop._full_messages()
+        loop._projection._full_messages()
 
 
 def test_agent_loop_runtime_working_directory_override() -> None:
@@ -272,7 +272,7 @@ def test_agent_loop_runtime_working_directory_override() -> None:
     agent.runtime_working_directory = "/tmp/remote-workspace"
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    messages = loop._full_messages()
+    messages = loop._projection._full_messages()
 
     assert '"working_directory":"/tmp/remote-workspace"' in messages[-1]["content"]
 
@@ -287,7 +287,7 @@ def test_runtime_tail_uses_bound_two_scope_notes_store() -> None:
     )
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert "Workspace notes" in content
     assert "Global notes" in content
@@ -304,7 +304,7 @@ def test_runtime_tail_reports_notes_store_base_exception_without_content() -> No
     )
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert "Notes unavailable: SystemExit" in content
     assert "notes-secret" not in content
@@ -318,7 +318,7 @@ def test_runtime_tail_notes_store_keyboard_interrupt_propagates() -> None:
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
     with pytest.raises(KeyboardInterrupt):
-        loop._full_messages()
+        loop._projection._full_messages()
 
 
 def test_runtime_tail_honors_notes_inject_false() -> None:
@@ -327,7 +327,7 @@ def test_runtime_tail_honors_notes_inject_false() -> None:
     agent.notes_store = SimpleNamespace(render=lambda **_kwargs: "MUST NOT BE INJECTED")
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert "MUST NOT BE INJECTED" not in content
 
@@ -356,7 +356,7 @@ def test_runtime_tail_distinguishes_running_and_delivered_subagents() -> None:
     )
     loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
 
-    content = loop._full_messages()[-1]["content"]
+    content = loop._projection._full_messages()[-1]["content"]
 
     assert (
         '"subagents":{"running":1,"blocked":0,"terminal":1,'

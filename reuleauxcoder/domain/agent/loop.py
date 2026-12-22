@@ -191,24 +191,6 @@ class AgentLoop:
         return not callable(flush) or flush() is not None
 
 
-    def _wire_settings(self, *args, **kwargs):
-        return self._projection._wire_settings(*args, **kwargs)
-
-
-    def _full_messages(self, *args, **kwargs):
-        return self._projection._full_messages(*args, **kwargs)
-
-
-    def _record_request_envelopes(self, *args, **kwargs):
-        return self._projection._record_request_envelopes(*args, **kwargs)
-
-    def _record_dispatched_request_envelope(self, *args, **kwargs):
-        return self._projection._record_dispatched_request_envelope(*args, **kwargs)
-
-
-    def _tool_schemas(self, *args, **kwargs):
-        return self._projection._tool_schemas(*args, **kwargs)
-
     def _record_image_traffic(self, attempt_id: str) -> None:
         attempts = getattr(self.agent.llm, "last_image_attempts", None)
         if not attempts or not any(
@@ -293,9 +275,9 @@ class AgentLoop:
                 "request_build",
                 detail=f"round {round_num + 1}",
             )
-            request_messages = self._full_messages()
-            request_tools = None if final_handoff else self._tool_schemas()
-            restored = getattr(self.agent, "_restored_replay_envelope", None)
+            request_messages = self._projection._full_messages()
+            request_tools = None if final_handoff else self._projection._tool_schemas()
+            restored = self._projection.state.restored_replay
             if (
                 not final_handoff
                 and restored is not None
@@ -526,7 +508,7 @@ class AgentLoop:
             if final_budget.local_request_estimate is not None:
                 local_request_estimate = final_budget.local_request_estimate
 
-            self._record_dispatched_request_envelope(
+            self._projection._record_dispatched_request_envelope(
                 request_messages,
                 request_tools or [],
                 attempt_id=attempt_id,

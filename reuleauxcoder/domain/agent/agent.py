@@ -212,10 +212,6 @@ class Agent:
         )
         self.history_completeness = "complete"
         self.request_projection_state = RequestProjectionState()
-        self.replay_envelope = None
-        self.request_envelopes: list = []
-        self._restored_replay_envelope = None
-        self._resume_runtime_descriptor_hash: str | None = None
         self.plan_controller = PlanController(self)
         self.goal_controller = GoalController(self)
         self.can_auto_continue_goal: Callable[[], bool] = lambda: False
@@ -313,33 +309,9 @@ class Agent:
     def replay_envelope(self):
         return self.request_projection_state.replay
 
-    @replay_envelope.setter
-    def replay_envelope(self, value):
-        self.request_projection_state.replay = value
-
     @property
     def request_envelopes(self):
         return self.request_projection_state.requests
-
-    @request_envelopes.setter
-    def request_envelopes(self, value):
-        self.request_projection_state.requests = value
-
-    @property
-    def _restored_replay_envelope(self):
-        return self.request_projection_state.restored_replay
-
-    @_restored_replay_envelope.setter
-    def _restored_replay_envelope(self, value):
-        self.request_projection_state.restored_replay = value
-
-    @property
-    def _resume_runtime_descriptor_hash(self):
-        return self.request_projection_state.resume_descriptor_hash
-
-    @_resume_runtime_descriptor_hash.setter
-    def _resume_runtime_descriptor_hash(self, value):
-        self.request_projection_state.resume_descriptor_hash = value
 
     def append_context_message(self, message: dict, *, source: str) -> None:
         self._append_message(message, source=source)
@@ -775,10 +747,11 @@ class Agent:
         )
         self._session_persist_callback = None
         self._session_persist_accepts_deferred = None
-        self.replay_envelope = getattr(session, "replay_envelope", None)
-        self._restored_replay_envelope = self.replay_envelope
-        self._resume_runtime_descriptor_hash = None
-        self.request_envelopes = list(getattr(session, "request_envelopes", ()))
+        projection_state = self.request_projection_state
+        projection_state.replay = getattr(session, "replay_envelope", None)
+        projection_state.restored_replay = projection_state.replay
+        projection_state.resume_descriptor_hash = None
+        projection_state.requests = list(getattr(session, "request_envelopes", ()))
         self.history_completeness = getattr(
             session, "history_completeness", "legacy_compacted_or_unknown"
         )
@@ -868,10 +841,11 @@ class Agent:
             agent_id=self.agent_id,
             performance_monitor=self.performance_monitor,
         )
-        self.replay_envelope = None
-        self._restored_replay_envelope = None
-        self._resume_runtime_descriptor_hash = None
-        self.request_envelopes = []
+        projection_state = self.request_projection_state
+        projection_state.replay = None
+        projection_state.restored_replay = None
+        projection_state.resume_descriptor_hash = None
+        projection_state.requests = []
         self.history_completeness = "complete"
         self._session_persist_callback = None
         self._session_persist_accepts_deferred = None
@@ -1655,8 +1629,8 @@ class Agent:
                 generation=self.session_generation, cancel_pending=True
             )
         self.context.invalidate_replay_prefix()
-        self._restored_replay_envelope = None
-        self._resume_runtime_descriptor_hash = None
+        self.request_projection_state.restored_replay = None
+        self.request_projection_state.resume_descriptor_hash = None
         self.history_ledger.append_context_view(
             [],
             reason="runtime reset",

@@ -70,6 +70,16 @@ class ManagedProcessView:
     observed: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ProcessAccess:
+    """Consumer identity and generation fence for one session operation."""
+
+    consumer: str
+    agent_id: str
+    owner_session_id: str | None
+    session_generation: int
+
+
 @dataclass(slots=True)
 class _ManagedEntry:
     handle: ProcessHandle
@@ -354,13 +364,34 @@ class ProcessManager:
     ) -> ProcessSnapshot:
         if retain_output_chars is not None and retain_output_chars < 1:
             raise ValueError("retain_output_chars must be positive")
-        entry, cursor, consumer_lock = self._entry_and_cursor(
+        return self._poll(
             session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=session_generation,
+            ProcessAccess(
+                consumer=consumer,
+                agent_id=agent_id,
+                owner_session_id=owner_session_id,
+                session_generation=session_generation,
+            ),
+            wait_ms=wait_ms,
+            cancellation=cancellation,
+            mark_observed=mark_observed,
+            retain_output_chars=retain_output_chars,
         )
+
+    def _poll(
+        self,
+        session_id: str,
+        access: ProcessAccess,
+        *,
+        wait_ms: int = 0,
+        cancellation: CancellationSignal | None = None,
+        mark_observed: bool = True,
+        retain_output_chars: int | None = None,
+    ) -> ProcessSnapshot:
+        if retain_output_chars is not None and retain_output_chars < 1:
+            raise ValueError("retain_output_chars must be positive")
+        consumer = access.consumer
+        entry, cursor, consumer_lock = self._entry_and_cursor(session_id, access)
         with consumer_lock:
             with self._lock:
                 current = self._entries.get(session_id)
@@ -412,23 +443,16 @@ class ProcessManager:
         owner_session_id: str | None,
         session_generation: int,
     ) -> ProcessSnapshot:
-        entry, _, _ = self._entry_and_cursor(
-            session_id,
+        access = ProcessAccess(
             consumer=consumer,
             agent_id=agent_id,
             owner_session_id=owner_session_id,
             session_generation=session_generation,
         )
+        entry, _, _ = self._entry_and_cursor(session_id, access)
         with entry.input_lock:
             self._write_input_bounded(entry, chars)
-        return self.poll(
-            session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=session_generation,
-            wait_ms=0,
-        )
+        return self._poll(session_id, access, wait_ms=0)
 
     def write_sensitive_line(
         self,
@@ -445,13 +469,13 @@ class ProcessManager:
             raise ValueError("hidden input cannot be empty")
         if "\n" in value or "\r" in value:
             raise ValueError("hidden input must be one line")
-        entry, _, _ = self._entry_and_cursor(
-            session_id,
+        access = ProcessAccess(
             consumer=consumer,
             agent_id=agent_id,
             owner_session_id=owner_session_id,
             session_generation=session_generation,
         )
+        entry, _, _ = self._entry_and_cursor(session_id, access)
         with entry.input_lock:
             byte_count = self._validated_input_byte_count(entry, value + "\n")
             with self._lock:
@@ -474,14 +498,7 @@ class ProcessManager:
                 value + "\n",
                 byte_count=byte_count,
             )
-        return self.poll(
-            session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=session_generation,
-            wait_ms=0,
-        )
+        return self._poll(session_id, access, wait_ms=0)
 
     def _validated_input_byte_count(
         self,
@@ -529,22 +546,15 @@ class ProcessManager:
         owner_session_id: str | None,
         session_generation: int,
     ) -> ProcessSnapshot:
-        entry, _, _ = self._entry_and_cursor(
-            session_id,
+        access = ProcessAccess(
             consumer=consumer,
             agent_id=agent_id,
             owner_session_id=owner_session_id,
             session_generation=session_generation,
         )
+        entry, _, _ = self._entry_and_cursor(session_id, access)
         entry.port.interrupt(session_id)
-        return self.poll(
-            session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=session_generation,
-            wait_ms=0,
-        )
+        return self._poll(session_id, access, wait_ms=0)
 
     def terminate(
         self,
@@ -556,22 +566,15 @@ class ProcessManager:
         session_generation: int,
         reason: str = "terminated",
     ) -> ProcessSnapshot:
-        entry, _, _ = self._entry_and_cursor(
-            session_id,
+        access = ProcessAccess(
             consumer=consumer,
             agent_id=agent_id,
             owner_session_id=owner_session_id,
             session_generation=session_generation,
         )
+        entry, _, _ = self._entry_and_cursor(session_id, access)
         entry.port.terminate(session_id, reason=reason)
-        return self.poll(
-            session_id,
-            consumer=consumer,
-            agent_id=agent_id,
-            owner_session_id=owner_session_id,
-            session_generation=session_generation,
-            wait_ms=0,
-        )
+        return self._poll(session_id, access, wait_ms=0)
 
     def get_view(
         self,
@@ -1015,27 +1018,25 @@ class ProcessManager:
     def _entry_and_cursor(
         self,
         session_id: str,
-        *,
-        consumer: str,
-        agent_id: str,
-        owner_session_id: str | None,
-        session_generation: int,
+        access: ProcessAccess,
     ) -> tuple[_ManagedEntry, ProcessCursor, threading.Lock]:
         with self._lock:
             entry = self._require_entry_locked(session_id)
             if not self._can_access(
                 entry,
-                agent_id=agent_id,
-                owner_session_id=owner_session_id,
-                session_generation=session_generation,
+                agent_id=access.agent_id,
+                owner_session_id=access.owner_session_id,
+                session_generation=access.session_generation,
             ):
                 raise ProcessSessionNotFound(
                     f"process session '{session_id}' is not available in this session"
                 )
-            consumer_lock = entry.consumer_locks.setdefault(consumer, threading.Lock())
+            consumer_lock = entry.consumer_locks.setdefault(
+                access.consumer, threading.Lock()
+            )
             return (
                 entry,
-                entry.cursors.get(consumer, ProcessCursor()),
+                entry.cursors.get(access.consumer, ProcessCursor()),
                 consumer_lock,
             )
 

@@ -53,7 +53,7 @@ def test_picker_roundtrip_and_selection_update_model_schema_without_new_discover
         prompt_fn=lambda: "",
         shell_name="bash",
     )
-    before = loop._tool_schemas()[0]["function"]["description"]
+    before = loop._projection._tool_schemas()[0]["function"]["description"]
     _handle_list(ListShells(), ctx)
     view = ctx.effect.views[0].view_model
     assert decode(encode(view)) == view
@@ -67,7 +67,7 @@ def test_picker_roundtrip_and_selection_update_model_schema_without_new_discover
         "choosing an already listed shell does not rerun WSL discovery"
     )
     assert tool.backend.process.shells.selected == option
-    after = loop._tool_schemas()[0]["function"]["description"]
+    after = loop._projection._tool_schemas()[0]["function"]["description"]
     assert (
         after != before
         and "Fish" in after
@@ -78,7 +78,7 @@ def test_picker_roundtrip_and_selection_update_model_schema_without_new_discover
     ctx.effect = CommandEffect()
     _handle_select(SelectShell("auto"), ctx)
     assert tool.backend.process.shells.selected is None
-    assert loop._tool_schemas()[0]["function"]["description"] == before
+    assert loop._projection._tool_schemas()[0]["function"]["description"] == before
 
 
 def test_remote_backend_does_not_offer_host_shells():

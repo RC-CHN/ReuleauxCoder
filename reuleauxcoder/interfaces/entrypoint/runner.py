@@ -554,18 +554,6 @@ class AppRunner:
         failures: dict[tuple[str, str], int] = {}
         issue_sink_available = True
         interrupted: KeyboardInterrupt | None = None
-        phase_by_message = {
-            "Closing pending interactions...": "stop_interactions",
-            "Stopping remote chat handler...": "stop_remote_chat",
-            "Stopping sub-agent workers...": "stop_subagents",
-            "Stopping shell process sessions...": "stop_processes",
-            "Disposing runtime extensions...": "dispose_extensions",
-            "Stopping remote relay HTTP service...": "stop_remote_relay",
-            "Stopping remote relay peers...": "stop_remote_relay",
-            "Disconnecting MCP servers...": "disconnect_mcp",
-            "Stopping language servers...": "stop_lsp",
-            "Releasing workspace monitors...": "release_monitors",
-        }
 
         def retain_failure(ref: str, error_type: str) -> None:
             nonlocal issue_sink_available, interrupted
@@ -626,28 +614,35 @@ class AppRunner:
                 retain_failure(ref, error_type)
             return False, None
 
-        def report(message: str) -> None:
+        def emit_shutdown_phase(
+            reporter: Any, ref: str, *, phase: str, **fields: Any
+        ) -> bool:
+            """Emit one shutdown phase under the shared operation identity."""
+            emitted, _ = settle(
+                ref,
+                lambda: reporter.emit_operation_phase(
+                    operation_id=shutdown_id,
+                    operation="shutdown",
+                    phase=phase,
+                    agent_id=getattr(agent, "agent_id", None),
+                    session_generation=getattr(agent, "session_generation", None),
+                    session_id=getattr(agent, "current_session_id", None),
+                    **fields,
+                ),
+            )
+            return emitted
+
+        def report(message: str, phase: str | None = None) -> None:
             nonlocal ui_reporter, progress_reporter
-            if ui_reporter is not None:
-                phase = phase_by_message.get(message)
-                if phase is not None:
-                    emitted, _ = settle(
-                        "shutdown_ui_phase",
-                        lambda: ui_reporter.emit_operation_phase(
-                            operation_id=shutdown_id,
-                            operation="shutdown",
-                            phase=phase,
-                            started_at=time.time(),
-                            cancelable=True,
-                            agent_id=getattr(agent, "agent_id", None),
-                            session_generation=getattr(
-                                agent, "session_generation", None
-                            ),
-                            session_id=getattr(agent, "current_session_id", None),
-                        ),
-                    )
-                    if not emitted:
-                        ui_reporter = None
+            if ui_reporter is not None and phase is not None:
+                if not emit_shutdown_phase(
+                    ui_reporter,
+                    "shutdown_ui_phase",
+                    phase=phase,
+                    started_at=time.time(),
+                    cancelable=True,
+                ):
+                    ui_reporter = None
             if progress_reporter is not None:
                 reported, _ = settle(
                     "shutdown_progress",
@@ -655,6 +650,19 @@ class AppRunner:
                 )
                 if not reported:
                     progress_reporter = None
+
+        def unbind_runtime_service(name: str) -> None:
+            if agent is None:
+                return
+            settle(
+                f"unbind_{name}",
+                lambda: agent.hook_registry.bind_runtime_service(name, None),
+            )
+
+        def detach_agent_attribute(name: str) -> None:
+            if agent is None:
+                return
+            settle(f"detach_{name}", lambda: setattr(agent, name, None))
 
         if agent is not None:
             discard_steering = getattr(
@@ -665,7 +673,7 @@ class AppRunner:
                     "discard_user_steering",
                     lambda: discard_steering(reason="session_exit"),
                 )
-            report("Closing pending interactions...")
+            report("Closing pending interactions...", phase="stop_interactions")
             shutdown_interactions = getattr(
                 getattr(agent, "ui_interactor", None), "shutdown", None
             )
@@ -677,12 +685,12 @@ class AppRunner:
         remote_chat_cleanup = self._remote_chat_cleanup
         self._remote_chat_cleanup = None
         if remote_chat_cleanup is not None:
-            report("Stopping remote chat handler...")
+            report("Stopping remote chat handler...", phase="stop_remote_chat")
             settle("stop_remote_chat", remote_chat_cleanup)
         if agent is not None:
             subagent_manager = getattr(agent, "_subagent_manager", None)
             if subagent_manager is not None:
-                report("Stopping sub-agent workers...")
+                report("Stopping sub-agent workers...", phase="stop_subagents")
                 # Jobs receive their cancellation signal above. Do not let an
                 # uncooperative provider/tool hold the foreground exit path.
                 settle(
@@ -692,7 +700,7 @@ class AppRunner:
         process_manager = self._process_manager
         self._process_manager = None
         if process_manager is not None:
-            report("Stopping shell process sessions...")
+            report("Stopping shell process sessions...", phase="stop_processes")
             process_stopped, process_report = settle(
                 "stop_processes", process_manager.shutdown
             )
@@ -720,21 +728,9 @@ class AppRunner:
                     f"{process_report.unknown} unknown, "
                     f"{process_report.reap_timeouts} reap timeout(s))."
                 )
-            if agent is not None:
-                def detach_process_manager() -> None:
-                    agent.process_manager = None
-
-                settle(
-                    "detach_process_manager",
-                    detach_process_manager,
-                )
-                settle(
-                    "unbind_process_manager",
-                    lambda: agent.hook_registry.bind_runtime_service(
-                        "process_manager", None
-                    ),
-                )
-        report("Disposing runtime extensions...")
+            detach_agent_attribute("process_manager")
+            unbind_runtime_service("process_manager")
+        report("Disposing runtime extensions...", phase="dispose_extensions")
         extensions_disposed, extension_diagnostics = settle(
             "dispose_extensions", self._extension_manager.dispose_all
         )
@@ -754,7 +750,7 @@ class AppRunner:
         relay_http_service = self._relay_http_service
         self._relay_http_service = None
         if relay_http_service is not None:
-            report("Stopping remote relay HTTP service...")
+            report("Stopping remote relay HTTP service...", phase="stop_remote_relay")
             artifact_resolved, artifact_provider = settle(
                 "resolve_remote_artifacts",
                 lambda: getattr(relay_http_service, "artifact_provider", None),
@@ -774,7 +770,7 @@ class AppRunner:
         relay_server = self._relay_server
         self._relay_server = None
         if relay_server is not None:
-            report("Stopping remote relay peers...")
+            report("Stopping remote relay peers...", phase="stop_remote_relay")
             peers_listed, peers = settle(
                 "list_remote_peers", relay_server.registry.list_online
             )
@@ -794,19 +790,14 @@ class AppRunner:
         mcp_manager = self._mcp_manager
         self._mcp_manager = None
         if mcp_manager is not None:
-            report("Disconnecting MCP servers...")
+            report("Disconnecting MCP servers...", phase="disconnect_mcp")
             settle("disconnect_mcp", mcp_manager.stop)
         lsp_manager = self._lsp_manager
         self._lsp_manager = None
         if lsp_manager is not None:
-            report("Stopping language servers...")
+            report("Stopping language servers...", phase="stop_lsp")
+            unbind_runtime_service("lsp_manager")
             if agent is not None:
-                settle(
-                    "unbind_lsp_manager",
-                    lambda: agent.hook_registry.bind_runtime_service(
-                        "lsp_manager", None
-                    ),
-                )
                 for tool in agent.tools:
                     bind = getattr(tool, "bind_lsp_manager", None)
                     if callable(bind):
@@ -817,30 +808,11 @@ class AppRunner:
             lsp_stopped, lsp_ok = settle("stop_lsp", lsp_manager.shutdown_all)
             if lsp_stopped and lsp_ok is False:
                 retain_failure("stop_lsp", "LspShutdownIncomplete")
-            if agent is not None:
-                def detach_lsp_manager() -> None:
-                    agent.lsp_manager = None
-
-                settle(
-                    "detach_lsp_manager",
-                    detach_lsp_manager,
-                )
+            detach_agent_attribute("lsp_manager")
         if agent is not None:
-            report("Releasing workspace monitors...")
-            settle(
-                "unbind_git_monitor",
-                lambda: agent.hook_registry.bind_runtime_service(
-                    "git_monitor", None
-                ),
-            )
-
-            def detach_git_monitor() -> None:
-                agent.git_monitor = None
-
-            settle(
-                "detach_git_monitor",
-                detach_git_monitor,
-            )
+            report("Releasing workspace monitors...", phase="release_monitors")
+            unbind_runtime_service("git_monitor")
+            detach_agent_attribute("git_monitor")
         self._git_monitor = None
         if getattr(agent, "_session_writer_lease", None) is not None:
             settle("close_session_writer", agent.unbind_session_persistence)
@@ -849,26 +821,19 @@ class AppRunner:
         if ui_reporter is not None:
             final_status = "failed" if failure_total else "completed"
             first_error_type = next(iter(failures), (None, None))[1]
-            emitted, _ = settle(
+            if not emit_shutdown_phase(
+                ui_reporter,
                 "shutdown_ui_final",
-                lambda: ui_reporter.emit_operation_phase(
-                    operation_id=shutdown_id,
-                    operation="shutdown",
-                    phase=final_status,
-                    status=final_status,
-                    detail=(
-                        f"{failure_total} cleanup failure(s)"
-                        if failure_total
-                        else None
-                    ),
-                    elapsed_ms=int(elapsed * 1000),
-                    error_type=first_error_type,
-                    agent_id=getattr(agent, "agent_id", None),
-                    session_generation=getattr(agent, "session_generation", None),
-                    session_id=getattr(agent, "current_session_id", None),
+                phase=final_status,
+                status=final_status,
+                detail=(
+                    f"{failure_total} cleanup failure(s)"
+                    if failure_total
+                    else None
                 ),
-            )
-            if not emitted:
+                elapsed_ms=int(elapsed * 1000),
+                error_type=first_error_type,
+            ):
                 ui_reporter = None
         failure_total = sum(failures.values())
         if failure_total:

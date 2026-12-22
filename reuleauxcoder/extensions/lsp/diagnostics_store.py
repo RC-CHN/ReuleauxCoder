@@ -104,6 +104,41 @@ class DiagnosticsStoreMixin(LspStatusMixin):
         transport_key: TransportKey | None = None,
     ) -> None: ...
 
+    async def _sync_document(
+        self,
+        server: LspClient,
+        transport_key: TransportKey | None,
+        file_path: Path,
+        *,
+        force: bool,
+        attributes: dict[str, PerformanceValue],
+    ) -> str:
+        """Notify the server of the on-disk document and commit its stamp.
+
+        Returns ``unchanged``, ``open`` or ``change`` and records the same
+        value in ``attributes`` before the notification, so a rejected open or
+        change still reports the attempt. The stamp is committed only after
+        the server accepted the notification.
+        """
+        document_key = (transport_key, file_path)
+        with self._lock:
+            last_stamp = self._document_sync_stamps.get(document_key)
+        snapshot = self._load_document_for_sync(
+            file_path, last_stamp=last_stamp, force=force,
+        )
+        if snapshot is None:
+            attributes["sync_kind"] = "unchanged"
+            return "unchanged"
+        sync_kind = "open" if last_stamp is None else "change"
+        attributes["sync_kind"] = sync_kind
+        if last_stamp is None:
+            await server.did_open(file_path, snapshot.content)
+        else:
+            await server.did_change(file_path, snapshot.content)
+        with self._lock:
+            self._document_sync_stamps[document_key] = snapshot.stamp
+        return sync_kind
+
     def enqueue_diagnostics(
         self,
         file_path: Path,
@@ -524,31 +559,26 @@ class DiagnosticsStoreMixin(LspStatusMixin):
                 "document_committed": request.document_committed,
             }
             try:
-                document_key = (resolved_transport_key, file_path)
-                with self._lock:
-                    last_stamp = self._document_sync_stamps.get(document_key)
-                snapshot = self._load_document_for_sync(
-                    file_path, last_stamp=last_stamp, force=request.document_committed
-                )
-                if snapshot is not None:
-                    sync_attributes["sync_kind"] = "open" if last_stamp is None else "change"
-                    try:
-                        if last_stamp is None:
-                            await server.did_open(file_path, snapshot.content)
-                        else:
-                            await server.did_change(file_path, snapshot.content)
-                        with self._lock:
-                            self._document_sync_stamps[document_key] = snapshot.stamp
-                        sync_status = "ok"
-                    except Exception as error:
-                        sync_status = self._performance_status(error)
-                        sync_attributes["error_type"] = type(error).__name__
+                try:
+                    sync_kind = await self._sync_document(
+                        server,
+                        resolved_transport_key,
+                        file_path,
+                        force=request.document_committed,
+                        attributes=sync_attributes,
+                    )
+                except Exception as error:
+                    # The outer phase handler reports every failure once; a
+                    # rejected notification is reported here as well.
+                    if sync_attributes["sync_kind"] != "unchanged":
                         logger.warning(
                             "LSP diagnostics document sync failed: language=%s error_type=%s",
                             get_language_id_string(lang),
                             type(error).__name__,
                         )
-                        raise
+                    raise
+                if sync_kind != "unchanged":
+                    sync_status = "ok"
 
                 # A successful file mutation is one ordered operation:
                 # synchronize the committed content, then notify save, then

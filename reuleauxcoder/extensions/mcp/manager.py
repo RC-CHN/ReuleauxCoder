@@ -319,12 +319,18 @@ class MCPManager:
 
     def _activate_server_locked(
         self,
+        slot: _MCPRuntimeSlot,
         server_name: str,
         client: MCPClient,
         tools: tuple[MCPTool, ...],
         *,
         activate_if_sealed: bool,
     ) -> None:
+        """Commit one current client generation as connected and publish its tools."""
+        slot.state = MCPRuntimeState.CONNECTED
+        slot.client = client
+        slot.tools = tools
+        slot.last_error_type = None
         self._clients[server_name] = client
         self._server_tools[server_name] = tools
         if self._initial_sealed and activate_if_sealed:
@@ -408,10 +414,8 @@ class MCPManager:
                 self._rebuild_tools_locked()
                 new_count = 0
             else:
-                slot.state = MCPRuntimeState.CONNECTED
-                slot.tools = tools
-                slot.last_error_type = None
                 self._activate_server_locked(
+                    slot,
                     server_name,
                     client,
                     tools,
@@ -649,11 +653,8 @@ class MCPManager:
                     stale = True
                 else:
                     stale = False
-                    slot.state = MCPRuntimeState.CONNECTED
-                    slot.client = client
-                    slot.tools = tools
-                    slot.last_error_type = None
                     self._activate_server_locked(
+                        slot,
                         config.name,
                         client,
                         tools,
@@ -667,21 +668,13 @@ class MCPManager:
             error_type = self._safe_error_type(error)
             success = False
             if client is not None:
-                try:
-                    await client.disconnect()
-                except Exception as cleanup_error:
-                    cleanup_error_type = self._safe_error_type(cleanup_error)
-                    self._emit(
-                        "error",
-                        f"MCP initial cleanup failed (server={config.name}, "
-                        f"generation={generation}, "
-                        f"error_type={cleanup_error_type}).",
-                    )
-                    self._record_runtime_issue(
-                        "mcp_initial_cleanup",
-                        cleanup_error_type,
-                        config.name,
-                    )
+                await self._disconnect_dropped_client(
+                    client,
+                    server_name=config.name,
+                    generation=generation,
+                    label="initial",
+                    issue="mcp_initial_cleanup",
+                )
             with self._state_lock:
                 self._initial_failures.add(config.name)
                 slot = self._runtime_slots.get(config.name)
@@ -886,11 +879,8 @@ class MCPManager:
                 and config.name not in self._suppressed_servers
             )
             if current and success:
-                slot.state = MCPRuntimeState.CONNECTED
-                slot.client = client
-                slot.tools = tools
-                slot.last_error_type = None
                 self._activate_server_locked(
+                    slot,
                     config.name,
                     client,
                     tools,
@@ -910,36 +900,23 @@ class MCPManager:
             snapshot, _ = catalog_update
             self._publish_catalog_snapshot(snapshot, server_name=config.name)
         if not current or not success:
-            try:
-                await client.disconnect()
-            except Exception as cleanup_error:
-                cleanup_error_type = self._safe_error_type(cleanup_error)
-                self._emit(
-                    "error",
-                    f"MCP stale/failed client cleanup failed "
-                    f"(server={config.name}, generation={generation}, "
-                    f"error_type={cleanup_error_type}).",
-                )
-                self._record_runtime_issue(
-                    "mcp_connect_cleanup",
-                    cleanup_error_type,
-                    config.name,
-                )
-        outcome = bool(current and success)
-        monitor = self.performance_monitor
-        if monitor is not None:
-            monitor.record(
-                "mcp",
-                "runtime_connect",
-                (time.monotonic() - started) * 1000,
-                status="ok" if outcome else "error",
-                attributes={
-                    "server_name": config.name,
-                    "generation": generation,
-                    "tool_count": len(tools) if outcome else 0,
-                    "error_type": error_type,
-                },
+            await self._disconnect_dropped_client(
+                client,
+                server_name=config.name,
+                generation=generation,
+                label="stale/failed client",
+                issue="mcp_connect_cleanup",
             )
+        outcome = bool(current and success)
+        self._record_runtime_operation(
+            "runtime_connect",
+            started,
+            server_name=config.name,
+            generation=generation,
+            status="ok" if outcome else "error",
+            tool_count=len(tools) if outcome else 0,
+            error_type=error_type,
+        )
         return outcome
 
     def disconnect_server(self, server_name: str) -> bool:
@@ -1025,6 +1002,31 @@ class MCPManager:
             tool_count=0,
         )
         return True
+
+    async def _disconnect_dropped_client(
+        self,
+        client: MCPClient,
+        *,
+        server_name: str,
+        generation: int,
+        label: str,
+        issue: str,
+    ) -> None:
+        """Disconnect a client that is no longer current.
+
+        A cleanup failure is reported under ``issue`` without masking the
+        outcome that made the client stale or failed.
+        """
+        try:
+            await client.disconnect()
+        except Exception as cleanup_error:
+            cleanup_error_type = self._safe_error_type(cleanup_error)
+            self._emit(
+                "error",
+                f"MCP {label} cleanup failed (server={server_name}, "
+                f"generation={generation}, error_type={cleanup_error_type}).",
+            )
+            self._record_runtime_issue(issue, cleanup_error_type, server_name)
 
     def _record_runtime_operation(
         self,

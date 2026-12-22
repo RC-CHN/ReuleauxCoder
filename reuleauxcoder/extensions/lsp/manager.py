@@ -811,23 +811,14 @@ class LspManager(TransportPoolMixin, DiagnosticsStoreMixin):
                 "request_kind": self._request_kind(req.method),
             }
             try:
-                document_key = (key, req.file_path)
-                with self._lock:
-                    last_stamp = self._document_sync_stamps.get(document_key)
-                snapshot = self._load_document_for_sync(
+                sync_kind = await self._sync_document(
+                    server,
+                    key,
                     req.file_path,
-                    last_stamp=last_stamp,
                     force=False,
+                    attributes=sync_attributes,
                 )
-                if snapshot is not None:
-                    sync_kind = "open" if last_stamp is None else "change"
-                    sync_attributes["sync_kind"] = sync_kind
-                    if last_stamp is None:
-                        await server.did_open(req.file_path, snapshot.content)
-                    else:
-                        await server.did_change(req.file_path, snapshot.content)
-                    with self._lock:
-                        self._document_sync_stamps[document_key] = snapshot.stamp
+                if sync_kind != "unchanged":
                     sync_attributes["document_version"] = self._document_version(
                         server,
                         req.file_path,
