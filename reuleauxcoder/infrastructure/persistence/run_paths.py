@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import stat
 import subprocess
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +16,7 @@ from typing import Literal
 from uuid import uuid4
 
 from reuleauxcoder.domain.exec import ExecSpec, valid_exec_id
+from reuleauxcoder.infrastructure.version_control.git_env import clean_git_env
 from reuleauxcoder.infrastructure.persistence.job_store import (
     JobJournal,
     atomic_json,
@@ -37,6 +41,7 @@ def resolve_workspace_lock_root(workspace: Path | str) -> Path:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=clean_git_env(),
             timeout=5,
             check=True,
         )
@@ -67,6 +72,10 @@ class RunPaths:
         return self.store_root / ".locks"
 
     @property
+    def worktrees_dir(self) -> Path:
+        return self.store_root / ".worktrees"
+
+    @property
     def run_lock(self) -> Path:
         return self.locks_dir / f"{self.run_id}.run.lock"
 
@@ -92,7 +101,7 @@ class RunPaths:
 
     @property
     def control_lock(self) -> Path:
-        return self.run_dir / "control.lock"
+        return self.locks_dir / f"{self.run_id}.control.lock"
 
     @property
     def control_file(self) -> Path:
@@ -114,6 +123,14 @@ class RunPaths:
     def tool_outputs_dir(self) -> Path:
         return self.run_dir / "tool-outputs"
 
+    @property
+    def worktree_file(self) -> Path:
+        return self.run_dir / "worktree.json"
+
+    @property
+    def patch_file(self) -> Path:
+        return self.run_dir / "changes.patch"
+
     def attempt_file(self, attempt_id: str) -> Path:
         return self.attempts_dir / f"{valid_exec_id(attempt_id)}.json"
 
@@ -125,6 +142,95 @@ def ensure_store_outside_workspace(store_root: Path, workspace: Path) -> None:
         .is_relative_to(workspace.expanduser().resolve())
     ):
         raise ValueError("Exec store must be outside the source workspace")
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return whether an existing path is a POSIX symlink or Windows link/junction."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if os.name == "nt":
+        if getattr(info, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+        ):
+            return True
+        if getattr(info, "st_reparse_tag", 0):
+            return True
+    return False
+
+
+def validate_store_layout(
+    paths: RunPaths,
+    forbidden_roots: Iterable[Path],
+    *,
+    worktree_target: Path | None = None,
+) -> None:
+    """Reject stores overlapping the repository or traversing unsafe links."""
+    forbidden = tuple(
+        Path(root).expanduser().resolve() for root in forbidden_roots
+    )
+    store_root = Path(os.path.normpath(paths.store_root.expanduser().absolute()))
+    targets = [
+        paths.store_root,
+        paths.locks_dir,
+        paths.run_dir,
+        paths.worktrees_dir,
+    ]
+    if worktree_target is not None:
+        targets.append(worktree_target)
+    for target in targets:
+        absolute = Path(os.path.normpath(target.expanduser().absolute()))
+        resolved = absolute.resolve()
+        for root in forbidden:
+            if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+                raise ValueError(
+                    f"Exec store path overlaps a repository path: {target}"
+                )
+        if absolute == store_root or not absolute.is_relative_to(store_root):
+            if os.path.lexists(absolute) and is_symlink_or_junction(absolute):
+                raise ValueError(
+                    f"Exec store path must not be a symlink or junction: {target}"
+                )
+            continue
+        current = absolute
+        while True:
+            if os.path.lexists(current) and is_symlink_or_junction(current):
+                raise ValueError(
+                    f"Exec store path must not be a symlink or junction: {current}"
+                )
+            if current == store_root:
+                break
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+    if worktree_target is not None and os.path.lexists(worktree_target):
+        raise ValueError(f"Worktree target already exists: {worktree_target}")
+
+
+def validate_output_path(
+    output_path: Path,
+    *,
+    store_root: Path,
+    forbidden_lock_dirs: Iterable[Path] = (),
+    forbidden_files: Iterable[Path] = (),
+) -> None:
+    """Keep --output away from the run store, lock directories and lock files."""
+    output = Path(output_path).expanduser()
+    resolved = output.resolve()
+    if resolved.is_relative_to(Path(store_root).expanduser().resolve()):
+        raise ValueError("--output must be outside the exec store")
+    for directory in forbidden_lock_dirs:
+        lock_dir = Path(directory).expanduser().resolve()
+        if resolved == lock_dir or resolved.is_relative_to(lock_dir):
+            raise ValueError("--output must not be inside a lock directory")
+    for path in forbidden_files:
+        lock_file = Path(path).expanduser().resolve()
+        if resolved == lock_file:
+            raise ValueError("--output must not overwrite a lock file")
 
 
 _ACTIVE = {"starting", "running", "stopping"}
@@ -273,6 +379,14 @@ class ExecStore:
                 paths.control_file, {"attempt_id": attempt_id, "action": action}
             )
         return {"run_id": paths.run_id, "requested": action}
+
+    def remove_state(self, run_id: str) -> None:
+        """Delete one run directory after the caller owns its run lock."""
+        paths = self.paths(run_id)
+        with lease(paths.locks_dir / "create.lock", wait=True):
+            with lease(paths.control_lock):
+                if paths.run_dir.exists():
+                    shutil.rmtree(paths.run_dir)
 
 
 class ExecJournal(JobJournal):

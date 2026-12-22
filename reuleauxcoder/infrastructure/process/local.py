@@ -7,6 +7,7 @@ import codecs
 from dataclasses import dataclass
 import errno
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -272,6 +273,7 @@ class LocalProcessPort:
         retained_bytes_per_stream: int = _DEFAULT_RETAINED_BYTES_PER_STREAM,
         poll_bytes_per_stream: int = _DEFAULT_POLL_BYTES_PER_STREAM,
         max_sessions: int = 64,
+        default_env: Mapping[str, str] | None = None,
     ) -> None:
         if retained_bytes_per_stream < 1:
             raise ValueError("retained_bytes_per_stream must be positive")
@@ -282,6 +284,7 @@ class LocalProcessPort:
         self._retained_bytes_per_stream = retained_bytes_per_stream
         self._poll_bytes_per_stream = poll_bytes_per_stream
         self._max_sessions = max_sessions
+        self._default_env = dict(default_env) if default_env is not None else None
         self._entries: dict[str, _LocalProcessEntry] = {}
         self._idempotency: dict[str, str] = {}
         self._starting: dict[str, _LocalStartReservation] = {}
@@ -348,22 +351,28 @@ class LocalProcessPort:
         result_handle: ProcessHandle | None = None
         start_error: BaseException | None = None
         try:
+            effective_env = env if env is not None else self._default_env
             selected_shell = self.shells.selected
             argv = (
                 shell_argv(selected_shell, command, cwd=cwd, tty=tty)
                 if selected_shell is not None
                 else get_platform_info().resolve_shell_invocation(command, tty=tty).argv
             )
+            argv = self._resolve_launcher(
+                argv,
+                effective_env,
+                prefer_path_lookup=selected_shell is None,
+            )
             session_id = f"proc_{uuid.uuid4().hex}"
             if tty:
                 process, pty_transport = self._spawn_pty(
                     argv,
                     cwd=cwd,
-                    env=env,
+                    env=effective_env,
                 )
                 mode = ProcessStreamMode.PTY
             else:
-                process = self._spawn_pipe(argv, cwd=cwd, env=env)
+                process = self._spawn_pipe(argv, cwd=cwd, env=effective_env)
                 pty_transport = None
                 mode = ProcessStreamMode.PIPE
 
@@ -450,6 +459,32 @@ class LocalProcessPort:
         else:
             kwargs["start_new_session"] = True
         return subprocess.Popen(list(argv), **kwargs)  # type: ignore[arg-type]
+
+    @staticmethod
+    def _resolve_launcher(
+        argv: tuple[str, ...],
+        env: Mapping[str, str] | None,
+        *,
+        prefer_path_lookup: bool = False,
+    ) -> tuple[str, ...]:
+        if not argv or env is None:
+            return argv
+        path_value = env.get("PATH")
+        if not path_value:
+            return argv
+        name = os.path.basename(argv[0])
+        resolved = (
+            shutil.which(name, path=path_value)
+            if prefer_path_lookup
+            else None
+        )
+        if resolved is None:
+            resolved = shutil.which(argv[0], path=path_value)
+        if resolved is None:
+            resolved = shutil.which(name, path=path_value)
+        if resolved is None:
+            return argv
+        return (resolved, *argv[1:])
 
     @staticmethod
     def _spawn_pty(

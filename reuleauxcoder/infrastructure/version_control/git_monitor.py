@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass
-import os
 from pathlib import Path
 import subprocess
 import threading
@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from reuleauxcoder.domain.version_control import GitWorkspace
+from reuleauxcoder.infrastructure.version_control.git_env import clean_git_env
 from reuleauxcoder.infrastructure.version_control.workspace import read_workspace
 
 
@@ -42,10 +43,11 @@ def _bounded_process(
     cwd: Path,
     timeout_seconds: float,
     max_output_bytes: int,
+    env: Mapping[str, str] | None = None,
 ) -> _CommandResult:
     """Run a process without ever retaining unbounded stdout."""
-    env = os.environ.copy()
-    env["GIT_OPTIONAL_LOCKS"] = "0"
+    process_env = dict(env) if env is not None else clean_git_env()
+    process_env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         process = subprocess.Popen(
             command,
@@ -53,7 +55,7 @@ def _bounded_process(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env=env,
+            env=process_env,
         )
     except FileNotFoundError:
         return _CommandResult(
@@ -152,8 +154,10 @@ class GitMonitor:
         group_limit: int = 2,
         path_limit: int = 96,
         cache_ttl_seconds: float = 0.5,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).expanduser().resolve(strict=False)
+        self._env = dict(env) if env is not None else clean_git_env()
         self.timeout_seconds = max(0.05, float(timeout_seconds))
         self.max_output_bytes = max(128, int(max_output_bytes))
         self.sample_limit = max(1, int(sample_limit))
@@ -208,6 +212,7 @@ class GitMonitor:
             cwd=cwd or self.workspace_root,
             timeout_seconds=self.timeout_seconds,
             max_output_bytes=max_output_bytes or self.max_output_bytes,
+            env=self._env,
         )
 
     def _discover_repo(self, *, turn_id: str) -> Path | None:

@@ -22,6 +22,7 @@ from reuleauxcoder.domain.workspace import (
     WorkspaceSearchResult,
     compile_portable_glob,
 )
+from reuleauxcoder.infrastructure.version_control.git_env import clean_git_env
 
 
 def _git_files(base: Path, timeout: float) -> Iterator[Path]:
@@ -40,7 +41,10 @@ def _git_files(base: Path, timeout: float) -> Iterator[Path]:
         "--",
     ]
     with subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=clean_git_env(),
     ) as process:
         timer = threading.Timer(timeout, process.kill)
         timer.start()
@@ -81,6 +85,7 @@ def _files(
             ["git", "-C", str(base), "rev-parse", "--is-inside-work-tree"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env=clean_git_env(),
             timeout=timeout,
             check=False,
         ).stdout.strip()

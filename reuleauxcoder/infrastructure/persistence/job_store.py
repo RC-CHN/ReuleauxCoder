@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import errno
+import math
 import os
 import re
 import shutil
@@ -59,8 +61,15 @@ class LeaseBusy(RuntimeError):
 
 
 @contextmanager
-def lease(path: Path, *, wait=False):
+def lease(path: Path, *, wait=False, timeout_seconds: float | None = None):
     """Keep the file: unlinking a locked inode would allow a second owner."""
+    if timeout_seconds is not None and (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds < 0
+    ):
+        raise ValueError("timeout_seconds must be finite and nonnegative")
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     stream = os.fdopen(descriptor, "r+b")
     locked = False
@@ -70,20 +79,54 @@ def lease(path: Path, *, wait=False):
 
             # Windows permits locking beyond EOF. Writing a placeholder before
             # acquiring the lock races with another handle that already owns it.
-            stream.seek(0)
-            try:
-                msvcrt.locking(
-                    stream.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1
-                )
-            except OSError as error:
-                raise LeaseBusy("Another process owns this job or workspace") from error
+            deadline = (
+                None
+                if timeout_seconds is None
+                else time.monotonic() + timeout_seconds
+            )
+            while True:
+                stream.seek(0)
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    contention = error.errno in {
+                        errno.EACCES,
+                        errno.EDEADLK,
+                    } or getattr(error, "winerror", None) in {32, 33}
+                    if not contention:
+                        raise
+                    if not wait or (
+                        deadline is not None and time.monotonic() >= deadline
+                    ):
+                        raise LeaseBusy(
+                            "Another process owns this job or workspace"
+                        ) from error
+                    time.sleep(0.01)
         else:
             import fcntl
 
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-            except BlockingIOError as error:
-                raise LeaseBusy("Another process owns this job or workspace") from error
+            if not wait:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise LeaseBusy(
+                        "Another process owns this job or workspace"
+                    ) from error
+            elif timeout_seconds is None:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout_seconds
+                while True:
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError as error:
+                        if time.monotonic() >= deadline:
+                            raise LeaseBusy(
+                                "Another process owns this job or workspace"
+                            ) from error
+                        time.sleep(0.01)
         locked = True
         yield
     finally:
