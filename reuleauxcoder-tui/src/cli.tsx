@@ -14,7 +14,7 @@ import {InputHistory} from './state/history.js';
 import {App} from './ui/App.js';
 import {safe} from './ui/format.js';
 import {configureTheme, DEFAULT_THEME, presets} from './ui/theme.js';
-import {loadTheme} from './ui/theme-config.js';
+import {loadThemeConfig} from './ui/theme-config.js';
 import {RENDER_FPS} from './ui/motion.js';
 
 async function main() {
@@ -31,7 +31,8 @@ async function main() {
   if (!values.backend && positionals.length) throw new Error('Backend arguments require --backend.');
   if (values.backend && (values.config || values.model || values.resume || values.python)) throw new Error('With --backend, pass backend options after --.');
   const cwd = resolve(values.cwd ?? process.cwd());
-  configureTheme(await loadTheme(values.theme, cwd));
+  const loadedTheme = await loadThemeConfig(values.theme, cwd);
+  configureTheme(loadedTheme.theme, loadedTheme.name);
   const repositoryPython = fileURLToPath(new URL(process.platform === 'win32' ? '../../.venv/Scripts/python.exe' : '../../.venv/bin/python', import.meta.url));
   const executable = values.backend ?? values.python ?? (existsSync(repositoryPython) ? repositoryPython : process.platform === 'win32' ? 'python' : 'python3');
   const args = values.backend ? positionals : ['-m', 'reuleauxcoder', '--rpc-stdio', ...['config', 'model', 'resume'].flatMap(name => {
@@ -43,7 +44,7 @@ async function main() {
   const child = spawn(executable, args, {cwd, stdio: ['pipe', 'pipe', 'pipe']});
   const peer = new RpcPeer(child.stdout, child.stdin);
   const client = new RuntimeClient(peer);
-  const controller = new TuiController(client, history);
+  const controller = new TuiController(client, history, {cwd, cliTheme: values.theme});
   let stderr = '';
   const exited = new Promise<void>(resolveExit => {child.once('exit', () => resolveExit()); child.once('error', () => resolveExit());});
   child.once('error', error => peer.close(error));

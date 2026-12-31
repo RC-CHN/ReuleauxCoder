@@ -1,0 +1,13 @@
+{
+  "extends": "terminal",
+  "accent": "#7dcfff",
+  "secondary": "#bb9af7",
+  "info": "#7dcfff",
+  "border": "#46536c",
+  "muted": "#8493aa",
+  "success": "#9ece6a",
+  "warning": "#e0af68",
+  "error": "#f7768e",
+  "selectionBackground": "#253a59",
+  "selectionText": "#c0e5ff"
+}

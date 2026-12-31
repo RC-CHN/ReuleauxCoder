@@ -1,0 +1,17 @@
+{
+  "accent": "#cba6f7",
+  "secondary": "#94e2d5",
+  "info": "#89b4fa",
+  "border": "#585b70",
+  "foreground": "#cdd6f4",
+  "background": "#1e1e2e",
+  "panelBackground": "#313244",
+  "additionBackground": "#233531",
+  "deletionBackground": "#3d2431",
+  "muted": "#9399b2",
+  "success": "#a6e3a1",
+  "warning": "#f9e2af",
+  "error": "#f38ba8",
+  "selectionBackground": "#45475a",
+  "selectionText": "#cdd6f4"
+}

@@ -5,7 +5,7 @@ import {safe} from './format.js';
 import {inputLayout, TranscriptLayout} from './viewport.js';
 import {hintRows, panelRows} from './panels.js';
 import {useMouseReporting, useTerminalInput} from './terminal.js';
-import {between, fit, rail, frameEdge, frameRow, keyHint, paint} from './theme.js';
+import {between, fit, rail, frameEdge, frameRow, keyHint, paint, themeRevision} from './theme.js';
 import {activityFor, ActivityLine} from './activity.js';
 import {queuedRows} from './queued.js';
 import {sidebarRows, workbenchLayout} from './sidebar.js';
@@ -15,13 +15,13 @@ import {Reveal} from './reveal.js';
 import {TextLayout} from './text-layout.js';
 import {STARTER_PROMPTS} from '../state/starters.js';
 
-const Rows = memo(function Rows({rows, height, width}: {rows: string[]; height: number; width: number}) {
+const Rows = memo(function Rows({rows, height, width}: {rows: string[]; height: number; width: number; themeVersion: number}) {
   const text = Array.from({length: height}, (_, index) => paint.surface(fit(rows[index] || '', width))).join('\n');
   return <Box flexDirection="column" height={height} flexShrink={0}><Text wrap="truncate">{text}</Text></Box>;
-}, (before, after) => before.width === after.width && before.height === after.height
+}, (before, after) => before.themeVersion === after.themeVersion && before.width === after.width && before.height === after.height
   && before.rows.length === after.rows.length && before.rows.every((row, index) => row === after.rows[index]));
 
-function ProcessSidebar({controller, width, height}: {controller: TuiController; width: number; height: number}) {
+function ProcessSidebar({controller, width, height, themeVersion}: {controller: TuiController; width: number; height: number; themeVersion: number}) {
   const [now, setNow] = useState(Date.now);
   const running = controller.session.state.goal?.status === 'active' || controller.session.gitStale
     || [...controller.session.processes.values()].some(process => process.state === 'running');
@@ -30,7 +30,7 @@ function ProcessSidebar({controller, width, height}: {controller: TuiController;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [running]);
-  return <Rows rows={sidebarRows(controller, width, height, now)} height={height} width={width}/>;
+  return <Rows rows={sidebarRows(controller, width, height, now)} height={height} width={width} themeVersion={themeVersion}/>;
 }
 
 export function App({controller: c, alternateScreen = false, mouse = true}: {controller: TuiController; alternateScreen?: boolean; mouse?: boolean}) {
@@ -38,8 +38,9 @@ export function App({controller: c, alternateScreen = false, mouse = true}: {con
   const {stdout} = useStdout();
   const {exit} = useApp();
   const {setCursorPosition} = useCursor();
+  const themeVersion = themeRevision();
   const layout = useMemo(() => new TranscriptLayout(), []);
-  const panelLayout = useMemo(() => new TextLayout(), [c.active, c.screen]);
+  const panelLayout = useMemo(() => new TextLayout(), [c.active, c.screen, themeVersion]);
   const hiddenLogoRows = useLogoCollapse();
   useEffect(() => {
     const resize = () => c.resize(stdout.rows || 24, stdout.columns || 80);
@@ -81,7 +82,7 @@ export function App({controller: c, alternateScreen = false, mouse = true}: {con
   const panelHints = panel ? hintRows(panel.hint, panelWidth).slice(0, panelHintBudget) : [];
   const transcriptHeight = Math.max(0, available - (panel ? panelHeight + 1 + panelHints.length : 0));
   const transcript = useMemo(() => layout.render(c.session.cells, width, transcriptHeight, c.offset, c.expanded, c.session.takeDirtyIndex()),
-    [layout, c.session.contentRevision, width, transcriptHeight, c.offset, c.expanded]);
+    [layout, c.session.contentRevision, width, transcriptHeight, c.offset, c.expanded, themeVersion]);
   c.viewportRows = Math.max(1, panel ? panelHeight : transcriptHeight); c.totalRows = transcript.total;
   if (c.offset !== null) c.offset = transcript.start;
   const backgroundCount = [...c.session.processes.values()].filter(process => process.state !== 'exited').length;
@@ -109,9 +110,9 @@ export function App({controller: c, alternateScreen = false, mouse = true}: {con
   const panelTransition = c.active ? `${c.active.request.request_id}:${c.interactionMode}`
     : `${c.screens.length}:${c.screen?.kind}:${c.screen?.title}:${c.screen?.kind === 'form' ? c.screen.index : ''}`;
   const sidebar = useMemo(() => dimensions.sidebar > 0
-    ? <ProcessSidebar controller={c} height={bodyHeight} width={dimensions.sidebar}/> : null,
+    ? <ProcessSidebar controller={c} height={bodyHeight} width={dimensions.sidebar} themeVersion={themeVersion}/> : null,
   [c, bodyHeight, dimensions.sidebar, c.session.state, c.session.sidebarRevision, c.session.plan, c.session.progress,
-    c.session.git, c.session.gitStale, c.session.fatal, c.active, liveActivity?.label]);
+    c.session.git, c.session.gitStale, c.session.fatal, c.active, liveActivity?.label, themeVersion]);
   // Coordinates include the root padding and the input's frame/rail prefix.
   setCursorPosition(composerInput.cursor ? {
     x: 5 + composerInput.cursor.x,
@@ -122,29 +123,29 @@ export function App({controller: c, alternateScreen = false, mouse = true}: {con
   } : undefined);
   return <Box flexDirection="column" paddingLeft={1} paddingRight={1} width={c.columns} height={height} overflowY="hidden">
     <Reveal key={c.session.fatal ? 'disconnected' : c.session.connected ? 'connected' : 'connecting'}>{progress =>
-      <Rows rows={chrome.header.map(row => paint.reveal(row, progress))} height={chrome.header.length} width={dimensions.width}/>
+      <Rows rows={chrome.header.map(row => paint.reveal(row, progress))} height={chrome.header.length} width={dimensions.width} themeVersion={themeVersion}/>
     }</Reveal>
     <Box flexDirection="row" height={bodyHeight} flexShrink={0}>
       <Box flexDirection="column" width={width} flexShrink={0}>
-        <Rows rows={transcript.rows.length ? transcript.rows : emptyRows} height={transcriptHeight} width={width}/>
+        <Rows rows={transcript.rows.length ? transcript.rows : emptyRows} height={transcriptHeight} width={width} themeVersion={themeVersion}/>
         {liveActivity && <ActivityLine key={c.closing ? 'shutdown' : liveActivity.label} {...liveActivity} width={width}/>}
         {panel && <Reveal key={panelTransition}>{progress => <>
-          <Rows rows={[paint.reveal(paint.panel(between(paint.badge(panelKind, c.active ? 'warning' : 'accent') + ' ' + paint.secondary(safe(panel.title)), paint.info(panel.navigation || ''), width)), progress)]} height={1} width={width}/>
-          <Rows rows={Array.from({length: panelHeight}, (_, index) => paint.reveal(rail(panel.rows[index] || '', width, panelColor), progress))} height={panelHeight} width={width}/>
-          <Rows rows={panelHints.map(hint => rail(hint, width, panelColor))} height={panelHints.length} width={width}/>
+          <Rows rows={[paint.reveal(paint.panel(between(paint.badge(panelKind, c.active ? 'warning' : 'accent') + ' ' + paint.secondary(safe(panel.title)), paint.info(panel.navigation || ''), width)), progress)]} height={1} width={width} themeVersion={themeVersion}/>
+          <Rows rows={Array.from({length: panelHeight}, (_, index) => paint.reveal(rail(panel.rows[index] || '', width, panelColor), progress))} height={panelHeight} width={width} themeVersion={themeVersion}/>
+          <Rows rows={panelHints.map(hint => rail(hint, width, panelColor))} height={panelHints.length} width={width} themeVersion={themeVersion}/>
         </>}</Reveal>}
       </Box>
       {dimensions.sidebar > 0 && <>
-        <Rows rows={Array.from({length: bodyHeight}, () => paint.border(' │ '))} height={bodyHeight} width={3}/>
+        <Rows rows={Array.from({length: bodyHeight}, () => paint.border(' │ '))} height={bodyHeight} width={3} themeVersion={themeVersion}/>
         {sidebar}
       </>}
     </Box>
-    {queue.length > 0 && <Rows rows={queue} height={queue.length} width={dimensions.width}/>}
+    {queue.length > 0 && <Rows rows={queue} height={queue.length} width={dimensions.width} themeVersion={themeVersion}/>}
     <ComposerEdge label={focused ? state.running ? 'YOU / STEERING' : 'YOU' : 'DRAFT'} detail={composerAction}
       width={dimensions.width} focused={focused}
       phase={c.session.fatal ? 'error' : c.active || state.approval_waiting ? 'attention' : liveActivity?.moving ? 'working' : 'idle'}/>
-    <Rows rows={composer} height={composerHeight} width={dimensions.width}/>
-    <Rows rows={[frameEdge(composerHint, dimensions.width, true, paint.muted)]} height={1} width={dimensions.width}/>
-    <Rows rows={[footer, ...(showStatus && chrome.status ? [chrome.status] : [])]} height={footerHeight} width={dimensions.width}/>
+    <Rows rows={composer} height={composerHeight} width={dimensions.width} themeVersion={themeVersion}/>
+    <Rows rows={[frameEdge(composerHint, dimensions.width, true, paint.muted)]} height={1} width={dimensions.width} themeVersion={themeVersion}/>
+    <Rows rows={[footer, ...(showStatus && chrome.status ? [chrome.status] : [])]} height={footerHeight} width={dimensions.width} themeVersion={themeVersion}/>
   </Box>;
 }

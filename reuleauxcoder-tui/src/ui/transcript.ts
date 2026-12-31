@@ -1,6 +1,6 @@
 import type {Cell} from '../state/session.js';
 import {diff, markdown, safe, wrap} from './format.js';
-import {paint} from './theme.js';
+import {paint, themeRevision} from './theme.js';
 import {toolGroupRows, transcriptGroups} from './tool-groups.js';
 import sliceAnsi from 'slice-ansi';
 import {markdownContext, tableHeader, type MarkdownContext} from './markdown-context.js';
@@ -167,7 +167,7 @@ export class TranscriptLayout {
   }
   private rows(index: number): string[] {
     const block = this.blocks[index], cell = block.cell;
-    const signature = `${this.width}/${this.expanded}/${block.number}/${cell.kind}/${cell.title}/${cell.tone}/${cell.streaming}/${block.first}/${block.last}/${block.fence ?? ''}/${block.table ?? ''}/${block.tools?.map(item => `${item.id}:${item.revision}`).join(',') ?? ''}`;
+    const signature = `${this.width}/${this.expanded}/${themeRevision()}/${block.number}/${cell.kind}/${cell.title}/${cell.tone}/${cell.streaming}/${block.first}/${block.last}/${block.fence ?? ''}/${block.table ?? ''}/${block.tools?.map(item => `${item.id}:${item.revision}`).join(',') ?? ''}`;
     let cached = this.cache.get(block.id);
     if (cached) {this.cache.delete(block.id); this.cacheRows -= cached.rows.length;}
     if (!cached || cached.text !== block.text || cached.signature !== signature) {

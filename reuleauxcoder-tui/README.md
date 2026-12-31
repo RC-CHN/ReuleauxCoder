@@ -76,9 +76,13 @@ node reuleauxcoder-tui/dist/cli.js --theme ember
 node reuleauxcoder-tui/dist/cli.js --theme /path/to/theme.json
 ```
 
-内置 `workbench`（默认，炭灰底色、琥珀与灰青双色）、`terminal`（使用终端自身配色）、`ocean`（冷蓝）、`ember`（暖琥珀）。`workbench` 设置界面背景和正文色，其余预设沿用终端背景和正文色。可用 `--theme terminal` 切回终端原生配色。
+内置预设拆分为 `src/ui/themes/*.json`：`workbench`（默认，炭灰底色、琥珀与灰青双色）、`terminal`（使用终端自身配色）、`ocean`（冷蓝）、`ember`（暖琥珀）、`tokyo-night`、`catppuccin`、`gruvbox`、`nord` 和浅色 `paper`。`terminal` / `ocean` / `ember` 沿用终端背景和正文色，其余预设自带完整表面底色。
 
-项目默认主题保存在前端工作目录的 `.rcoder/tui-theme.json`。可以直接写 `"ember"`，也可以继承主题并覆盖颜色：
+TUI 内支持实时切换主题：
+- 输入 `/theme`（或在 `/`、`Ctrl+P` 菜单中选择 **Theme**）打开选择器；`↑` / `↓` 或输入过滤词即时预览全屏配色，`Enter` 应用并写入 `~/.rcoder/tui-theme.json`，`Esc` 还原。
+- 输入 `/theme <预设名|JSON路径>` 直接切换（预设名会同步保存到 `~/.rcoder/tui-theme.json`，自定义 JSON 路径仅在当前会话生效）。
+
+项目主题保存在前端工作目录的 `.rcoder/tui-theme.json`，用户默认主题保存在 `~/.rcoder/tui-theme.json`。可以直接写 `"nord"`，也可以继承主题并覆盖颜色：
 
 ```json
 {
@@ -101,7 +105,7 @@ node reuleauxcoder-tui/dist/cli.js --theme /path/to/theme.json
 }
 ```
 
-颜色支持 `#RRGGBB`，以及 `black`、`red`、`green`、`yellow`、`blue`、`magenta`、`cyan`、`white`、`gray`、`default`。`muted: "default"` 使用终端弱化样式；背景和正文设置为 `default` 时沿用终端颜色。优先级为 `--theme` > 项目主题文件 > `workbench`。已有的自定义对象如果省略 `extends`，仍继承 `terminal`，新增色号无需补填。启动时读取配置；错误配置会给出文件和字段信息。主题定义与配色逻辑集中在 `src/ui/theme.ts`，加载逻辑在 `theme-config.ts`。
+颜色支持 `#RRGGBB`，以及 `black`、`red`、`green`、`yellow`、`blue`、`magenta`、`cyan`、`white`、`gray`、`default`。`muted: "default"` 使用终端弱化样式；背景和正文设置为 `default` 时沿用终端颜色。优先级为 `--theme` > 项目 `.rcoder/tui-theme.json` > 用户 `~/.rcoder/tui-theme.json` > `workbench`。已有的自定义对象如果省略 `extends`，仍继承 `terminal`，新增色号无需补填。启动时读取配置；错误配置会给出文件和字段信息。主题定义与配色逻辑集中在 `src/ui/theme.ts` 与 `src/ui/themes/*.json`，加载与持久化在 `theme-config.ts`。
 
 ## 交互
 

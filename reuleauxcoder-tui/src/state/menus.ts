@@ -1,6 +1,6 @@
 import {menuActions, type Action, type Json, type Parameter} from '@reuleauxcoder/client';
 
-export interface Menu {name: string; title: string; description: string; group: string; order: number; actions: Action[]}
+export interface Menu {name: string; title: string; description: string; group: string; order: number; actions: Action[]; open?: () => void | Promise<void>}
 const FEATURE_INFO: Record<string, {title: string; description: string; group: string; order: number}> = {
   goal: {title: 'Goal', description: 'Keep working toward an objective', group: 'Work', order: 1},
   sessions: {title: 'Session history', description: 'Continue a previous conversation', group: 'Work', order: 2},

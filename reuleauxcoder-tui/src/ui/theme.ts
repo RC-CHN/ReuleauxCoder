@@ -1,5 +1,14 @@
 import sliceAnsi from 'slice-ansi';
 import stringWidth from 'string-width';
+import terminalPreset from './themes/terminal.json' with {type: 'json'};
+import workbenchPreset from './themes/workbench.json' with {type: 'json'};
+import oceanPreset from './themes/ocean.json' with {type: 'json'};
+import emberPreset from './themes/ember.json' with {type: 'json'};
+import tokyoNightPreset from './themes/tokyo-night.json' with {type: 'json'};
+import catppuccinPreset from './themes/catppuccin.json' with {type: 'json'};
+import gruvboxPreset from './themes/gruvbox.json' with {type: 'json'};
+import nordPreset from './themes/nord.json' with {type: 'json'};
+import paperPreset from './themes/paper.json' with {type: 'json'};
 
 export interface Theme {
   accent: string;
@@ -19,32 +28,35 @@ export interface Theme {
   selectionText: string;
 }
 
-const terminal: Theme = {
-  accent: 'cyan', secondary: 'magenta', info: 'blue', border: 'gray', foreground: 'default', background: 'default',
-  panelBackground: 'default', additionBackground: 'default', deletionBackground: 'default',
-  muted: 'default', success: 'green', warning: 'yellow', error: 'red',
-  selectionBackground: 'blue', selectionText: 'white',
+const terminal: Theme = {...terminalPreset};
+const withBase = (preset: {extends?: string} & Partial<Theme>): Theme => {
+  const {extends: _extends, ...colors} = preset;
+  return {...terminal, ...colors};
 };
+
 export const DEFAULT_THEME = 'workbench';
 export const presets: Record<string, Theme> = {
+  workbench: withBase(workbenchPreset),
   terminal,
-  workbench: {
-    ...terminal,
-    accent: '#dbac6a', secondary: '#93b8ac', info: '#9fbad6', border: '#46524f', foreground: '#dedcd3', background: '#191d1e',
-    muted: '#919b98', success: '#93b8ac', warning: '#e4b976', error: '#e58c7d',
-    panelBackground: '#242c2a', additionBackground: '#24382f', deletionBackground: '#3c2b2a',
-    selectionBackground: '#35423e', selectionText: '#f1e5cd',
-  },
-  ocean: {
-    ...terminal, secondary: '#bb9af7', info: '#7dcfff', border: '#46536c',
-    accent: '#7dcfff', muted: '#8493aa', success: '#9ece6a', warning: '#e0af68',
-    error: '#f7768e', selectionBackground: '#253a59', selectionText: '#c0e5ff',
-  },
-  ember: {
-    ...terminal, secondary: '#9bc5b5', info: '#a6bacd', border: '#65544a',
-    accent: '#eab676', muted: '#a5988c', success: '#a8ba83', warning: '#e6bf72',
-    error: '#ed8a80', selectionBackground: '#493329', selectionText: '#fff0da',
-  },
+  ocean: withBase(oceanPreset),
+  ember: withBase(emberPreset),
+  'tokyo-night': withBase(tokyoNightPreset),
+  catppuccin: withBase(catppuccinPreset),
+  gruvbox: withBase(gruvboxPreset),
+  nord: withBase(nordPreset),
+  paper: withBase(paperPreset),
+};
+
+export const PRESET_DESCRIPTIONS: Record<string, string> = {
+  workbench: 'Warm charcoal surface with amber & sage accents (default)',
+  terminal: 'Pure ANSI palette inheriting terminal colors',
+  ocean: 'Cool blue & violet accents on terminal background',
+  ember: 'Warm amber & terracotta accents on terminal background',
+  'tokyo-night': 'Deep navy surface with crisp blue & violet accents',
+  catppuccin: 'Catppuccin Mocha dark surface with lavender & teal',
+  gruvbox: 'Warm retro charcoal surface with ochre & aqua',
+  nord: 'Arctic slate surface with frost blue accents',
+  paper: 'Clean warm light surface for bright terminals',
 };
 
 const ansiColors: Record<string, number> = {
@@ -72,8 +84,24 @@ export function resolveTheme(value: unknown): Theme {
   return theme;
 }
 
+const sameTheme = (left: Theme, right: Theme) => (Object.keys(terminal) as (keyof Theme)[]).every(key => left[key] === right[key]);
+const matchingPresetName = (theme: Theme) => Object.entries(presets).find(([, preset]) => sameTheme(preset, theme))?.[0];
+
 let current = presets[DEFAULT_THEME];
-export function configureTheme(theme: Theme) {current = {...theme};}
+let currentName = DEFAULT_THEME;
+let revision = 0;
+
+export function currentTheme(): Theme {return {...current};}
+export function currentThemeName(): string {return currentName;}
+export function themeRevision(): number {return revision;}
+
+export function configureTheme(theme: Theme, name?: string) {
+  current = {...theme};
+  currentName = name ?? matchingPresetName(theme) ?? 'custom';
+  revision++;
+  fittedRows.clear();
+  fittedChars = 0;
+}
 
 function colorCode(color: string, background = false): string {
   if (Object.hasOwn(ansiColors, color)) return `\x1b[${ansiColors[color] + (background ? 10 : 0)}m`;

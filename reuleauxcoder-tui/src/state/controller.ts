@@ -1,4 +1,6 @@
 import {EventEmitter} from 'node:events';
+import {existsSync} from 'node:fs';
+import {homedir} from 'node:os';
 import {isDeepStrictEqual} from 'node:util';
 import type {Key} from 'ink';
 import {RpcTimeoutError, RuntimeClient, commandRank, slashNames, decode, inputDraft} from '@reuleauxcoder/client';
@@ -13,11 +15,14 @@ import {HistoryBrowser} from './history-browser.js';
 import {STARTER_PROMPTS} from './starters.js';
 import type {HistoryOperation} from '@reuleauxcoder/client';
 import {fields} from '../ui/format.js';
+import {configureTheme, currentTheme, currentThemeName, keyHint, PRESET_DESCRIPTIONS, presets, resolveTheme, type Theme} from '../ui/theme.js';
+import {loadThemeConfig, projectThemePath, saveUserTheme} from '../ui/theme-config.js';
 import type {SelectionViewport} from './scroll.js';
 import {editImageDraft, pastedImagePath, replaceSpan, type DraftImage} from './images.js';
 
+export interface ThemeOptions {cwd?: string; homeDir?: string; cliTheme?: string}
 export interface Item {label: string; description: string; current?: boolean; id?: string | null; select(): void | Promise<void>}
-export interface ListScreen {kind: 'list'; title: string; items: Item[]; index: number; filter: Editor; menu?: Menu; panel?: Panel; panelPath?: string[]; output?: string; contentOffset?: number | null; contentHeight?: number; contentEnd?: number}
+export interface ListScreen {kind: 'list'; title: string; items: Item[]; index: number; filter: Editor; menu?: Menu; panel?: Panel; panelPath?: string[]; output?: string; contentOffset?: number | null; contentHeight?: number; contentEnd?: number; hint?: () => string[]; onHighlight?: (item: Item | undefined) => void; onClose?: (confirmed: boolean) => void}
 export interface DocumentScreen {kind: 'document'; title: string; body: string; offset: number; end?: number; menu?: Menu}
 export interface FormScreen {kind: 'form'; title: string; action: Action; values: {[key: string]: Json}; index: number; input: Editor; error: string}
 export interface HistoryScreen {kind: 'history'; title: string; browser: HistoryBrowser; menu?: never}
@@ -26,7 +31,7 @@ export type Screen = ListScreen | DocumentScreen | FormScreen | HistoryScreen;
 export class TuiController extends EventEmitter {
   readonly session = new SessionStore();
   readonly submissions: SubmissionQueue;
-  menus: Menu[] = [];
+  menus: Menu[];
   composer = editor();
   images: DraftImage[] = [];
   queueFocus: string | null = null;
@@ -79,8 +84,9 @@ export class TuiController extends EventEmitter {
     return !window.total || index * window.perItem < window.offset + window.height && (index + 1) * window.perItem > window.offset;
   }
 
-  constructor(readonly client: RuntimeClient, readonly history = new InputHistory()) {
+  constructor(readonly client: RuntimeClient, readonly history = new InputHistory(), private readonly themeOptions: ThemeOptions = {}) {
     super();
+    this.menus = this.localMenus();
     this.submissions = new SubmissionQueue(client, this.session, message => {this.status = message; this.changed();});
     const listen = (source: EventEmitter | RuntimeClient, event: string, listener: (...args: any[]) => void) => {
       source.on(event, listener);
@@ -99,7 +105,10 @@ export class TuiController extends EventEmitter {
       const epoch = this.viewEpoch;
       this.pendingView = this.pendingView.then(() => this.openView(view, wire, epoch)).catch(this.fail);
     });
-    listen(client, 'initialized', info => {this.menus = menusFromCatalog(client.catalog); this.session.initialize(info);});
+    listen(client, 'initialized', info => {
+      this.menus = [...menusFromCatalog(client.catalog), ...this.localMenus()].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+      this.session.initialize(info);
+    });
     listen(client, 'state', state => {
       if (state.workspace !== this.session.state.workspace) {
         this.session.git = null;
@@ -162,8 +171,115 @@ export class TuiController extends EventEmitter {
   }
   get palette(): Menu[] {
     if (this.active || this.screen || this.queueFocus || this.paletteDismissed || !this.composer.text.startsWith('/')) return [];
-    return this.menus.map(menu => ({menu, rank: commandRank(this.composer.text, menu.actions.flatMap(slashNames), menuSearchText(menu))}))
+    return this.menus.map(menu => ({menu, rank: commandRank(this.composer.text, [menu.name, ...menu.actions.flatMap(slashNames)], menuSearchText(menu))}))
       .filter(item => Number.isFinite(item.rank)).sort((left, right) => left.rank - right.rank).map(item => item.menu);
+  }
+  private localMenus(): Menu[] {
+    return [{
+      name: '/theme', title: 'Theme', description: 'Preview and switch TUI color theme',
+      group: 'Preferences', order: 11.5, actions: [], open: () => this.openThemePicker(),
+    }];
+  }
+  private themeCwd() {return this.themeOptions.cwd ?? process.cwd();}
+  private themeHome() {return this.themeOptions.homeDir ?? homedir();}
+  private async applyThemeChoice(choice: string) {
+    const cwd = this.themeCwd(), homeDir = this.themeHome();
+    if (Object.hasOwn(presets, choice)) {
+      configureTheme(resolveTheme(choice), choice);
+      await this.persistPresetTheme(choice, cwd, homeDir);
+      this.changed();
+      return;
+    }
+    try {
+      const loaded = await loadThemeConfig(choice, cwd, homeDir);
+      configureTheme(loaded.theme, loaded.name);
+      this.status = `Theme: ${loaded.name} (active for this session)`;
+      this.changed();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !/[\\/]/.test(choice) && !choice.endsWith('.json')) {
+        throw new Error(`Unknown theme "${choice}". Available: ${Object.keys(presets).join(', ')} (or a JSON file path).`);
+      }
+      throw error;
+    }
+  }
+  private async persistPresetTheme(name: string, cwd: string, homeDir: string) {
+    try {
+      await saveUserTheme(name, homeDir);
+      const overrideNote = this.themeOptions.cliTheme
+        ? '; --theme overrides on startup'
+        : existsSync(projectThemePath(cwd)) ? '; .rcoder/tui-theme.json overrides in this workspace' : '';
+      this.status = `Theme: ${name} (saved to ~/.rcoder/tui-theme.json${overrideNote})`;
+    } catch (error) {
+      this.status = `Theme: ${name} (active for this session; could not save: ${(error as Error).message})`;
+    }
+  }
+  async openThemePicker() {
+    const cwd = this.themeCwd(), homeDir = this.themeHome();
+    const previousTheme = currentTheme();
+    const previousName = currentThemeName();
+    const previewThemes = new Map<string, {theme: Theme; name: string}>();
+    let confirmed = false;
+    let previewed = false;
+    const items: Item[] = Object.keys(presets).map(name => {
+      previewThemes.set(name, {theme: resolveTheme(name), name});
+      return {
+        id: name,
+        label: name,
+        description: PRESET_DESCRIPTIONS[name] ?? '',
+        current: name === previousName,
+        select: async () => {
+          confirmed = true;
+          this.screens = [];
+          this.viewEpoch++;
+          configureTheme(resolveTheme(name), name);
+          await this.persistPresetTheme(name, cwd, homeDir);
+          this.changed();
+        },
+      };
+    });
+    const projectFile = projectThemePath(cwd);
+    if (existsSync(projectFile)) {
+      try {
+        const loaded = await loadThemeConfig(projectFile, cwd, homeDir);
+        previewThemes.set('__project__', {theme: loaded.theme, name: 'project'});
+        items.push({
+          id: '__project__',
+          label: 'project',
+          description: 'Workspace theme (.rcoder/tui-theme.json)',
+          current: previousName === 'project',
+          select: () => {
+            confirmed = true;
+            this.screens = [];
+            this.viewEpoch++;
+            configureTheme(loaded.theme, 'project');
+            this.status = 'Theme: project (.rcoder/tui-theme.json)';
+            this.changed();
+          },
+        });
+      } catch {
+        // Ignore broken project theme in picker; direct /theme <path> surfaces full error.
+      }
+    }
+    this.viewEpoch++;
+    this.paletteDismissed = true;
+    const screen: ListScreen = {
+      ...this.list('Theme', items),
+      hint: () => [keyHint('↑↓', 'preview'), keyHint('Enter', 'apply'), keyHint('Esc', 'revert')],
+      onHighlight: item => {
+        const target = item?.id ? previewThemes.get(item.id) : undefined;
+        if (!target) return;
+        previewed = true;
+        configureTheme(target.theme, target.name);
+      },
+      onClose: accepted => {
+        if (!accepted && !confirmed && previewed) {
+          configureTheme(previousTheme, previousName);
+          this.status = 'Theme preview cancelled.';
+        }
+      },
+    };
+    this.screens = [screen];
+    this.changed();
   }
   listItems(screen: ListScreen) {
     return screen.items.map(item => ({item, rank: commandRank(screen.filter.text, [item.label], `${item.label} ${item.description}`)}))
@@ -301,6 +417,11 @@ export class TuiController extends EventEmitter {
   private list(title: string, items: Item[], menu?: Menu, panel?: Panel): ListScreen {return {kind: 'list', title, items, index: Math.max(0, items.findIndex(item => item.current)), filter: editor(), menu, panel};}
   private actionItems(menu: Menu): Item[] {return menu.actions.map(action => ({label: actionLabel(action), description: action.description.match(/^(?:\[[^\]]+\]\s*)+/)?.[0] ?? '', select: () => this.chooseAction(action)}));}
   async openMenu(menu: Menu, query = '') {
+    if (menu.open) {
+      this.paletteDismissed = true;
+      await menu.open();
+      return;
+    }
     this.viewEpoch++;
     this.screens = [this.list(menu.title, this.actionItems(menu), menu)];
     this.paletteDismissed = true; this.changed();
@@ -529,7 +650,13 @@ export class TuiController extends EventEmitter {
     }
     if (key.ctrl && input === 'c') {
       if (this.active) this.answer(cancellation(this.active.kind));
-      else if (this.screen) {for (const screen of this.screens) if (screen.kind === 'history') screen.browser.dispose(); this.screens = []; this.viewEpoch++;}
+      else if (this.screen) {
+        for (const screen of this.screens) {
+          if (screen.kind === 'history') screen.browser.dispose();
+          if (screen.kind === 'list') screen.onClose?.(false);
+        }
+        this.screens = []; this.viewEpoch++;
+      }
       else if (this.composer.text || this.images.length) {this.composer = editor(); this.images = []; this.imageNumber = 0; this.leaveInputHistory(); this.exitConfirm = false;}
       else if (this.session.state.stopping) await this.finish();
       else if (this.session.state.running && !this.session.fatal) {
@@ -551,7 +678,11 @@ export class TuiController extends EventEmitter {
     if (this.active) {this.interactionKey(input, key); this.changed(); return;}
     if (key.escape) {
       this.exitConfirm = false;
-      if (this.screen) {this.screens.pop(); this.viewEpoch++;}
+      if (this.screen) {
+        const popped = this.screens.pop();
+        if (popped?.kind === 'list') popped.onClose?.(false);
+        this.viewEpoch++;
+      }
       else this.paletteDismissed = true;
       this.changed(); return;
     }
@@ -560,10 +691,19 @@ export class TuiController extends EventEmitter {
       if (screen.kind === 'document' && screen.title === 'Session details' && input === 'h' && this.client.info.history_query) {this.showHistory(); return;}
       if (screen.kind === 'list') {
         const items = this.listItems(screen);
-        if (key.upArrow || key.downArrow) {this.selection(screen).follow = true; screen.index = Math.max(0, Math.min(items.length - 1, screen.index + (key.upArrow ? -1 : 1)));}
+        if (key.upArrow || key.downArrow) {
+          this.selection(screen).follow = true;
+          const next = Math.max(0, Math.min(items.length - 1, screen.index + (key.upArrow ? -1 : 1)));
+          if (next !== screen.index) {screen.index = next; screen.onHighlight?.(items[screen.index]);}
+        }
         else if (key.return) {if (this.revealSelection(screen, screen.index)) await items[screen.index]?.select();}
         else if (screen.panel?.body && (key.home || key.end)) screen.contentOffset = key.home ? 0 : null;
-        else if (screen.panel?.filterable !== false) {screen.filter = edit(screen.filter, input, key); screen.index = 0; this.selection(screen).follow = true;}
+        else if (screen.panel?.filterable !== false) {
+          screen.filter = edit(screen.filter, input, key);
+          screen.index = 0;
+          this.selection(screen).follow = true;
+          screen.onHighlight?.(this.listItems(screen)[0]);
+        }
       } else if (screen.kind === 'document') {
         if (key.tab && screen.menu) this.screens.push(this.list(screen.menu.title, this.actionItems(screen.menu), screen.menu));
         else if (key.upArrow || key.downArrow) {this.scrollBy(key.upArrow ? -1 : 1); return;}
@@ -612,6 +752,12 @@ export class TuiController extends EventEmitter {
         else throw new Error('Usage: /detach <image number|all>');
         this.composer = editor(this.images.map(item => item.label).join(' '));
         this.status = `${this.images.length} draft images remaining.`;
+      } else if (text === '/theme' || text.startsWith('/theme ')) {
+        let choice = text.slice('/theme'.length).trim();
+        if (choice.length >= 2 && ['"', "'"].includes(choice[0]) && choice.at(-1) === choice[0]) choice = choice.slice(1, -1);
+        this.composer = editor();
+        if (!choice) await this.openThemePicker();
+        else await this.applyThemeChoice(choice);
       } else if (text === '/retry') {
         this.composer = editor();
         this.inputChanged();

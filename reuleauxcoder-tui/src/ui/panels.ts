@@ -76,7 +76,7 @@ export function panelRows(c: TuiController, width: number, height: number, layou
     }
     const input = height > 1 && screen.panel?.filterable !== false ? inputLayout(screen.filter, width - 2, 1) : undefined;
     const filter = input?.rows.map(row => '⌕ ' + row + (screen.filter.text ? '' : paint.muted('Filter options…'))) ?? [];
-    return {title: screen.title, rows: [...filter, ...selectionRows(items, screen.index, width, height - filter.length, c.selection(screen))], cursor: input?.cursor && {...input.cursor, x: input.cursor.x + 2}, hint: [keyHint('↑↓', 'select'), keyHint('Enter', 'open'), keyHint('Esc', 'back')], navigation: `${items.length ? screen.index + 1 : 0}/${items.length}`};
+    return {title: screen.title, rows: [...filter, ...selectionRows(items, screen.index, width, height - filter.length, c.selection(screen))], cursor: input?.cursor && {...input.cursor, x: input.cursor.x + 2}, hint: screen.hint ? screen.hint() : [keyHint('↑↓', 'select'), keyHint('Enter', 'open'), keyHint('Esc', 'back')], navigation: `${items.length ? screen.index + 1 : 0}/${items.length}`};
   }
   if (screen?.kind === 'document') {
     const rows = layout.rows(screen.body, width, () => safe(screen.body).split('\n').map(row => {

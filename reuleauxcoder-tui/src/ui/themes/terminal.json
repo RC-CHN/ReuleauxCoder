@@ -1,0 +1,17 @@
+{
+  "accent": "cyan",
+  "secondary": "magenta",
+  "info": "blue",
+  "border": "gray",
+  "foreground": "default",
+  "background": "default",
+  "panelBackground": "default",
+  "additionBackground": "default",
+  "deletionBackground": "default",
+  "muted": "default",
+  "success": "green",
+  "warning": "yellow",
+  "error": "red",
+  "selectionBackground": "blue",
+  "selectionText": "white"
+}
