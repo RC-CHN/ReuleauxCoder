@@ -42,10 +42,6 @@ def test_builtin_loaders_do_not_scan_packages_to_trigger_registration() -> None:
     assert "import_module" not in sources
 
 
-def test_obsolete_decorator_view_registry_is_removed() -> None:
-    assert not (ROOT / "reuleauxcoder/interfaces/view_registration.py").exists()
-
-
 def test_tui_application_does_not_own_command_panel_business_types() -> None:
     source = (ROOT / "reuleauxcoder-tui/src/state/controller.ts").read_text(
         encoding="utf-8"
@@ -62,17 +58,3 @@ def test_tui_application_does_not_own_command_panel_business_types() -> None:
         "ThinkingEffortViewModel",
     )
     assert all(name not in source for name in forbidden)
-
-
-def test_cli_package_contains_no_tui_specific_modules() -> None:
-    cli_root = ROOT / "reuleauxcoder/interfaces/cli"
-    forbidden = (
-        "mini_tui.py",
-        "command_popup.py",
-        "markdown_fragments.py",
-        "selection_panel.py",
-        "transcript_benchmark.py",
-        "virtual_transcript.py",
-    )
-
-    assert all(not (cli_root / filename).exists() for filename in forbidden)

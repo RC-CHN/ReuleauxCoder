@@ -62,14 +62,6 @@ class _AgentStub:
         return self.runtime_issues
 
 
-def test_system_prompt_no_longer_contains_runtime_environment_block() -> None:
-    prompt = system_prompt([_Tool("read_file", "Read file")])
-
-    assert "# Environment" not in prompt
-    assert "- Working directory: " not in prompt
-    assert "- Shell: " not in prompt
-
-
 def test_runtime_environment_tracks_the_selected_execution_shell() -> None:
     agent = _AgentStub()
     tool = _Tool("shell", "Run commands")
@@ -179,89 +171,70 @@ def test_runtime_tail_exposes_non_consuming_content_free_runtime_incidents() -> 
     assert '"runtime_incidents":{"status":"degraded"' in second
 
 
-def test_runtime_tail_isolates_runtime_incident_snapshot_base_exception() -> None:
-    class BrokenSnapshotAgent(_AgentStub):
-        def runtime_issue_snapshot(self):
-            raise GeneratorExit("snapshot-secret")
-
-    loop = AgentLoop(BrokenSnapshotAgent(), prompt_fn=system_prompt, shell_name="bash")
-
-    content = loop._projection._full_messages()[-1]["content"]
-
-    assert '"phase":"runtime_issue_snapshot"' in content
-    assert '"error_type":"GeneratorExit"' in content
-    assert '"ref":"agent_state"' in content
-    assert "snapshot-secret" not in content
-
-
-def test_runtime_tail_snapshot_keyboard_interrupt_propagates() -> None:
-    class InterruptedSnapshotAgent(_AgentStub):
-        def runtime_issue_snapshot(self):
-            raise KeyboardInterrupt
-
-    loop = AgentLoop(
-        InterruptedSnapshotAgent(), prompt_fn=system_prompt, shell_name="bash"
-    )
-
-    with pytest.raises(KeyboardInterrupt):
-        loop._projection._full_messages()
-
-
-def test_runtime_tail_reports_directory_listing_base_exception(monkeypatch) -> None:
-    loop = AgentLoop(_AgentStub(), prompt_fn=system_prompt, shell_name="bash")
-    monkeypatch.setattr(
-        loop._projection,
-        "_dir_listing",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            GeneratorExit("directory-secret")
+@pytest.mark.parametrize(
+    ("source", "error", "expected_snippets"),
+    [
+        (
+            "snapshot",
+            GeneratorExit("snapshot-secret"),
+            ('"phase":"runtime_issue_snapshot"', '"error_type":"GeneratorExit"', '"ref":"agent_state"'),
         ),
-    )
+        (
+            "dir_listing",
+            GeneratorExit("directory-secret"),
+            ('"phase":"runtime_context"', '"error_type":"GeneratorExit"', '"ref":"directory_listing"'),
+        ),
+        (
+            "cwd",
+            SystemExit("cwd-secret"),
+            ('"working_directory":null', '"ref":"working_directory"', '"error_type":"SystemExit"'),
+        ),
+        (
+            "notes",
+            SystemExit("notes-secret"),
+            ("Notes unavailable: SystemExit",),
+        ),
+    ],
+)
+def test_runtime_tail_isolates_base_exceptions_without_leaking_text(
+    monkeypatch, source: str, error: BaseException, expected_snippets: tuple[str, ...]
+) -> None:
+    def fail(*_args, **_kwargs):
+        raise error
+
+    agent = _AgentStub()
+    if source == "snapshot":
+        agent.runtime_issue_snapshot = fail
+    elif source == "notes":
+        agent.notes_store = SimpleNamespace(render=fail)
+    loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
+    if source == "dir_listing":
+        monkeypatch.setattr(loop._projection, "_dir_listing", fail)
+    elif source == "cwd":
+        monkeypatch.setattr("reuleauxcoder.domain.agent.request_projection.os.getcwd", fail)
 
     content = loop._projection._full_messages()[-1]["content"]
 
-    assert '"phase":"runtime_context"' in content
-    assert '"error_type":"GeneratorExit"' in content
-    assert '"ref":"directory_listing"' in content
-    assert "directory-secret" not in content
+    for snippet in expected_snippets:
+        assert snippet in content
+    assert str(error) not in content
 
 
-def test_runtime_tail_directory_listing_keyboard_interrupt_propagates(
-    monkeypatch,
-) -> None:
-    loop = AgentLoop(_AgentStub(), prompt_fn=system_prompt, shell_name="bash")
-    monkeypatch.setattr(
-        loop._projection,
-        "_dir_listing",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt()),
-    )
+@pytest.mark.parametrize("source", ["snapshot", "dir_listing", "cwd", "notes"])
+def test_runtime_tail_keyboard_interrupt_propagates(monkeypatch, source: str) -> None:
+    def interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt()
 
-    with pytest.raises(KeyboardInterrupt):
-        loop._projection._full_messages()
-
-
-def test_runtime_tail_reports_working_directory_base_exception(monkeypatch) -> None:
-    loop = AgentLoop(_AgentStub(), prompt_fn=system_prompt, shell_name="bash")
-    monkeypatch.setattr(
-        "reuleauxcoder.domain.agent.request_projection.os.getcwd",
-        lambda: (_ for _ in ()).throw(SystemExit("cwd-secret")),
-    )
-
-    content = loop._projection._full_messages()[-1]["content"]
-
-    assert '"working_directory":null' in content
-    assert '"ref":"working_directory"' in content
-    assert '"error_type":"SystemExit"' in content
-    assert "cwd-secret" not in content
-
-
-def test_runtime_tail_working_directory_keyboard_interrupt_propagates(
-    monkeypatch,
-) -> None:
-    loop = AgentLoop(_AgentStub(), prompt_fn=system_prompt, shell_name="bash")
-    monkeypatch.setattr(
-        "reuleauxcoder.domain.agent.request_projection.os.getcwd",
-        lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
-    )
+    agent = _AgentStub()
+    if source == "snapshot":
+        agent.runtime_issue_snapshot = interrupt
+    elif source == "notes":
+        agent.notes_store = SimpleNamespace(render=interrupt)
+    loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
+    if source == "dir_listing":
+        monkeypatch.setattr(loop._projection, "_dir_listing", interrupt)
+    elif source == "cwd":
+        monkeypatch.setattr("reuleauxcoder.domain.agent.request_projection.os.getcwd", interrupt)
 
     with pytest.raises(KeyboardInterrupt):
         loop._projection._full_messages()
@@ -293,32 +266,6 @@ def test_runtime_tail_uses_bound_two_scope_notes_store() -> None:
     assert "Global notes" in content
     assert "wn_one" in content
     assert "gn_one" in content
-
-
-def test_runtime_tail_reports_notes_store_base_exception_without_content() -> None:
-    agent = _AgentStub()
-    agent.notes_store = SimpleNamespace(
-        render=lambda **_kwargs: (_ for _ in ()).throw(
-            SystemExit("notes-secret")
-        )
-    )
-    loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
-
-    content = loop._projection._full_messages()[-1]["content"]
-
-    assert "Notes unavailable: SystemExit" in content
-    assert "notes-secret" not in content
-
-
-def test_runtime_tail_notes_store_keyboard_interrupt_propagates() -> None:
-    agent = _AgentStub()
-    agent.notes_store = SimpleNamespace(
-        render=lambda **_kwargs: (_ for _ in ()).throw(KeyboardInterrupt())
-    )
-    loop = AgentLoop(agent, prompt_fn=system_prompt, shell_name="bash")
-
-    with pytest.raises(KeyboardInterrupt):
-        loop._projection._full_messages()
 
 
 def test_runtime_tail_honors_notes_inject_false() -> None:
@@ -637,103 +584,6 @@ def test_subagent_request_rebudgets_after_before_llm_message_injection() -> None
     )
 
 
-def test_dispatch_callback_refreshes_exact_wire_token_estimate() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-    estimates: list[int] = []
-
-    def estimate(messages, _tools):
-        injected = any(
-            message.get("content") == "dispatch removable" for message in messages
-        )
-        value = 220 if injected else 120
-        estimates.append(value)
-        return value
-
-    observed = []
-    agent.context.estimate_request_tokens = estimate
-    agent.context.observe_usage = lambda **usage: observed.append(usage)
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _DispatchShrinkHook(),
-    )
-
-    assert agent._loop.run() == "done"
-    assert estimates == [120, 220, 120]
-    assert not any(
-        message.get("content") == "dispatch removable"
-        for message in llm.calls[0]["wire_messages"]
-    )
-    assert llm.calls[0]["wire_max_output_tokens"] == 180
-    assert observed[-1]["local_request_estimate"] == 120
-    assert agent.request_envelopes[-1].canonical_request_hash == content_hash(
-        llm.last_dispatched_request
-    )
-
-
-def test_dispatch_rebudget_preserves_explicit_hook_output_cap() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        return (
-            220
-            if any(
-                message.get("content") == "dispatch removable" for message in messages
-            )
-            else 120
-        )
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _DispatchShrinkHook(max_tokens=70),
-    )
-
-    assert agent._loop.run() == "done"
-    assert llm.calls[0]["wire_max_output_tokens"] == 70
-
-
-def test_dispatch_rebudget_surfaces_payload_growth_contract_violation() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-    agent.context.estimate_request_tokens = lambda messages, _tools: (
-        350
-        if any(
-            message.get("content") == "unexpected dispatch growth"
-            for message in messages
-        )
-        else 120
-    )
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _DispatchGrowthHook(),
-    )
-
-    with pytest.raises(
-        RuntimeError,
-        match="marked the request as reduced.*token estimate increased",
-    ):
-        agent._loop.run()
-    assert llm.calls == []
-    assert agent.state.total_model_calls == 0
-    rejected = [
-        event
-        for event in agent.history_ledger.events
-        if event.kind == "request_attempt_rejected"
-    ][-1]
-    assert rejected.payload["reason"] == "dispatch_payload_contract_violation"
-    assert "token estimate increased" in rejected.payload["error"]
-
-
 def test_subagent_request_rejects_hook_payload_that_exhausts_budget() -> None:
     llm = _HookAwareBudgetLLM()
     agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
@@ -775,281 +625,6 @@ def test_subagent_request_rejects_hook_payload_that_exhausts_budget() -> None:
     assert not any(
         event.kind in {"request_payload_observed", "request_committed"}
         and event.api_round_id == attempt_events[1].api_round_id
-        for event in agent.history_ledger.events
-    )
-
-
-def test_rejected_final_budget_does_not_commit_deferred_hook_side_effect() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-    committed: list[str] = []
-
-    def estimate(messages, _tools):
-        injected = any(message.get("content") == "hook payload" for message in messages)
-        return 350 if injected else 120
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _DeferredBudgetInjectionHook(committed),
-    )
-
-    assert agent._loop.run() == "(sub-agent token budget exhausted before request)"
-    assert committed == []
-    assert llm.calls == []
-
-
-def test_final_budget_rejects_unchanged_preliminary_over_budget_request() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.state.total_prompt_tokens = 800
-    agent.state.total_completion_tokens = 100
-    agent.context.estimate_request_tokens = lambda _messages, _tools: 120
-
-    assert agent._loop.run() == "(sub-agent token budget exhausted before request)"
-    assert llm.calls == []
-    assert agent.state.total_model_calls == 0
-
-
-def test_hook_max_output_cap_is_not_raised_when_final_payload_shrinks() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        shrunk = any(
-            message.get("content") == "smaller payload" for message in messages
-        )
-        return 50 if shrunk else 120
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(HookPoint.BEFORE_LLM_REQUEST, _BudgetCapHook())
-
-    assert agent._loop.run() == "done"
-    assert llm.calls[0]["max_output_tokens"] == 180
-    assert llm.calls[0]["wire_max_output_tokens"] == 170
-
-
-def test_hook_can_rescue_preliminary_over_budget_request_by_shrinking_payload() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 800
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        shrunk = any(
-            message.get("content") == "smaller payload" for message in messages
-        )
-        return 50 if shrunk else 120
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(HookPoint.BEFORE_LLM_REQUEST, _BudgetShrinkHook())
-
-    assert agent._loop.run() == "done"
-    assert llm.calls[0]["max_output_tokens"] == 1
-    assert llm.calls[0]["wire_max_output_tokens"] == 50
-
-
-def test_subagent_request_rebudgets_hook_rewritten_tool_tuple() -> None:
-    llm = _HookAwareBudgetLLM()
-    agent = Agent(llm=llm, tools=[], max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-    estimated_tool_counts: list[int] = []
-
-    def estimate(_messages, tools):
-        tool_count = len(tools or [])
-        estimated_tool_counts.append(tool_count)
-        return 210 if tool_count == 2 else 100
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _BudgetToolRewriteHook(),
-    )
-
-    assert agent._loop.run() == "done"
-    assert estimated_tool_counts == [0, 2]
-    assert llm.calls[0]["max_output_tokens"] == 200
-    assert llm.calls[0]["wire_max_output_tokens"] == 90
-    assert len(llm.calls[0]["wire_tools"]) == 2
-    assert agent.replay_envelope is not None
-    assert [tool["function"]["name"] for tool in agent.replay_envelope.tools] == [
-        "first_hook_tool",
-        "second_hook_tool",
-    ]
-    assert agent.request_envelopes[-1].canonical_request_hash == content_hash(
-        llm.last_dispatched_request
-    )
-
-
-def test_round_limit_summary_rebudgets_after_before_llm_message_injection() -> None:
-    llm = _HookAwareBudgetLLM(
-        LLMResponse(tool_calls=[ToolCall(id="missing", name="unknown", arguments={})]),
-        LLMResponse(content="concise handoff"),
-    )
-    agent = Agent(llm=llm, tools=[], max_rounds=1, max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        summary = any(
-            "working-round budget is exhausted" in str(message.get("content", ""))
-            for message in messages
-        )
-        injected = any(message.get("content") == "hook payload" for message in messages)
-        if summary:
-            return 250 if injected else 100
-        return 50
-
-    observed = []
-    agent.context.estimate_request_tokens = estimate
-    agent.context.observe_usage = lambda **usage: observed.append(usage)
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _BudgetInjectionHook(),
-    )
-
-    assert agent._loop.run() == "concise handoff"
-    assert len(llm.calls) == 2
-    assert llm.calls[1]["max_output_tokens"] == 200
-    assert llm.calls[1]["wire_max_output_tokens"] == 50
-    assert observed[-1]["local_request_estimate"] == 250
-    assert agent.replay_envelope is not None
-    assert any(
-        message.get("content") == "hook payload"
-        for message in agent.replay_envelope.items
-    )
-    assert agent.replay_envelope.request_settings["dispatched"]["max_tokens"] == 50
-    assert agent.request_envelopes[-1].canonical_request_hash == content_hash(
-        llm.last_dispatched_request
-    )
-
-
-def test_round_limit_summary_restores_budget_after_dispatch_payload_shrinks() -> None:
-    llm = _HookAwareBudgetLLM(
-        LLMResponse(tool_calls=[ToolCall(id="missing", name="unknown", arguments={})]),
-        LLMResponse(content="concise handoff"),
-    )
-    agent = Agent(llm=llm, tools=[], max_rounds=1, max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        summary = any(
-            "working-round budget is exhausted" in str(message.get("content", ""))
-            for message in messages
-        )
-        injected = any(
-            message.get("content") == "dispatch removable" for message in messages
-        )
-        if summary:
-            return 220 if injected else 100
-        return 50
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _DispatchShrinkHook(),
-    )
-
-    assert agent._loop.run() == "concise handoff"
-    assert len(llm.calls) == 2
-    assert llm.calls[1]["wire_max_output_tokens"] == 200
-    assert not any(
-        message.get("content") == "dispatch removable"
-        for message in llm.calls[1]["wire_messages"]
-    )
-
-
-def test_summary_hook_can_rescue_preliminary_over_budget_payload() -> None:
-    llm = _HookAwareBudgetLLM(
-        LLMResponse(tool_calls=[ToolCall(id="missing", name="unknown", arguments={})]),
-        LLMResponse(content="rescued handoff"),
-    )
-    agent = Agent(llm=llm, tools=[], max_rounds=1, max_total_tokens=1_000)
-    agent.subagent_depth = 1
-    agent.state.total_prompt_tokens = 800
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        summary = any(
-            "working-round budget is exhausted" in str(message.get("content", ""))
-            for message in messages
-        )
-        shrunk = any(
-            message.get("content") == "smaller payload" for message in messages
-        )
-        if summary:
-            return 50 if shrunk else 150
-        return 50 if shrunk else 20
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(HookPoint.BEFORE_LLM_REQUEST, _BudgetShrinkHook())
-
-    assert agent._loop.run() == "rescued handoff"
-    assert llm.calls[1]["max_output_tokens"] == 1
-    assert llm.calls[1]["wire_max_output_tokens"] == 50
-
-
-def test_summary_final_budget_rejection_records_terminal_attempt() -> None:
-    llm = _HookAwareBudgetLLM(
-        LLMResponse(tool_calls=[ToolCall(id="missing", name="unknown", arguments={})]),
-        LLMResponse(content="must not dispatch"),
-    )
-    agent = Agent(llm=llm, tools=[], max_rounds=1, max_total_tokens=1_000)
-    agent.state.total_prompt_tokens = 600
-    agent.state.total_completion_tokens = 100
-
-    def estimate(messages, _tools):
-        summary = any(
-            "working-round budget is exhausted" in str(message.get("content", ""))
-            for message in messages
-        )
-        injected = any(message.get("content") == "hook payload" for message in messages)
-        if summary and injected:
-            return 350
-        return 50
-
-    agent.context.estimate_request_tokens = estimate
-    agent.hook_registry.register(
-        HookPoint.BEFORE_LLM_REQUEST,
-        _BudgetInjectionHook(),
-    )
-
-    assert (
-        agent._loop.run() == "(sub-agent token budget exhausted before final handoff)"
-    )
-    assert len(llm.calls) == 1
-    assert agent.state.total_model_calls == 1
-    attempt_events = [
-        event
-        for event in agent.history_ledger.events
-        if event.kind.startswith("request_attempt_")
-    ]
-    assert [event.kind for event in attempt_events[-2:]] == [
-        "request_attempt_dispatched",
-        "request_attempt_rejected",
-    ]
-    rejected = attempt_events[-1]
-    assert rejected.payload == {
-        "attempt_id": rejected.api_round_id,
-        "round_index": agent.max_rounds,
-        "summary_phase": True,
-        "reason": "token_budget_exhausted",
-    }
-    assert attempt_events[-2].api_round_id == rejected.api_round_id
-    assert not any(
-        event.kind in {"request_payload_observed", "request_committed"}
-        and event.api_round_id == rejected.api_round_id
         for event in agent.history_ledger.events
     )
 

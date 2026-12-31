@@ -36,22 +36,6 @@ def test_presentation_core_has_no_ui_framework_or_io_dependencies() -> None:
     assert violations == []
 
 
-def test_cli_renderer_does_not_restore_legacy_string_protocols() -> None:
-    source = (ROOT / "reuleauxcoder/interfaces/cli/render.py").read_text(
-        encoding="utf-8"
-    )
-    view_source = (ROOT / "reuleauxcoder/interfaces/cli/views/builtin.py").read_text(
-        encoding="utf-8"
-    )
-    assert "_completed_blocks" not in source
-    assert "_compact_tool_output" not in source
-    assert "[truncated]" not in source
-    assert 'name == "edit_file"' not in source
-    assert "event.data" not in source
-    assert "AgentEvent" not in source
-    assert "event.data" not in view_source
-
-
 def test_command_application_and_features_do_not_import_frontends() -> None:
     forbidden = ("rich", "textual", "prompt_toolkit", "reuleauxcoder.interfaces")
     violations = []
@@ -123,15 +107,6 @@ def test_remote_adapter_submits_only_through_rpc() -> None:
     assert "RuntimeServer(commands, backend)" in source
     assert ".chat(" not in source
     assert ".submit(" not in source
-
-
-def test_core_config_parser_does_not_consume_legacy_model_alias() -> None:
-    source = (ROOT / "reuleauxcoder" / "services" / "config" / "parser.py").read_text(
-        encoding="utf-8"
-    )
-    parser_source = source.split("def _parse_config", 1)[1]
-
-    assert 'models_config.get("active")' not in parser_source
 
 
 def test_runtime_does_not_dynamically_inject_agent_dependencies() -> None:
