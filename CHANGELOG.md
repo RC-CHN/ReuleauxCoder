@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.1 - 2026-12-31
+
+- Add live in-TUI `/theme` switching with real-time full-screen preview (`↑↓` / filter), `Esc` revert, `Enter` apply and `~/.rcoder/tui-theme.json` user persistence (`--theme` > workspace `.rcoder/tui-theme.json` > user `~/.rcoder/tui-theme.json` > `workbench`), plus direct `/theme <preset|path>` switching.
+- Extract built-in TUI themes into standalone JSON presets under `reuleauxcoder-tui/src/ui/themes/` and add `tokyo-night`, `catppuccin`, `gruvbox`, `nord`, and light `paper` alongside `workbench`, `terminal`, `ocean`, and `ember`.
+- Fix session restore so stale/deleted model profiles or unmatched legacy `runtime.model` values (such as fallback `gpt-4o`) no longer overwrite the active configured main/subagent model profiles.
+
 ## 0.13.0 - 2026-12-22
 
 - Add non-interactive `rcoder exec` and `rcoder review` worker entry points with machine-readable JSON handoffs (`-o`), `read-only` and `workspace-auto` policies, `--check-argv` / `--artifact` / `--protect` verification gates, unified workspace locks shared with `rcoder job`, and synchronous no-progress Goal circuit breaking.
