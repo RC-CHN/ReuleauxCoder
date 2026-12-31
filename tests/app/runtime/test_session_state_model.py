@@ -233,3 +233,101 @@ def test_runtime_state_round_trip_preserves_approval_pattern() -> None:
     assert restored.session_approval_rules[0].tool_name == "edit_file"
     assert restored.session_approval_rules[0].pattern == "src/app.py"
     assert restored.session_approval_rules[0].scope_key == "session-workspace"
+
+
+def _session_with_runtime(**runtime_fields) -> SimpleNamespace:
+    defaults = dict(
+        model=None,
+        active_mode=None,
+        llm_debug_trace=None,
+        active_main_model_profile=None,
+        active_sub_model_profile=None,
+        skills_disabled=[],
+        approval_rules=[],
+        plan_state={},
+        progress_state={},
+        goal=None,
+    )
+    defaults.update(runtime_fields)
+    return SimpleNamespace(
+        runtime_state=SimpleNamespace(**defaults),
+        messages=[],
+        total_prompt_tokens=0,
+        total_completion_tokens=0,
+        active_mode=None,
+        checkpoints=(),
+    )
+
+
+def test_restore_keeps_config_profiles_when_session_model_or_profile_is_stale() -> None:
+    config = _config()
+    config.model_profiles["flash"] = _profile("flash")
+    config.active_main_model_profile = "sonnet"
+    config.active_sub_model_profile = "flash"
+
+    # Legacy/empty session with unmatched default model (e.g. gpt-4o) and null profiles.
+    agent = _agent()
+    apply_session_runtime_state(
+        _session_with_runtime(model="gpt-4o", active_main_model_profile=None, active_sub_model_profile=None),
+        config,
+        agent,
+    )
+    assert agent.active_main_model_profile == "sonnet"
+    assert agent.llm.model == "model-sonnet"
+    assert agent.active_sub_model_profile == "flash"
+
+    # Deleted main and sub profiles fall back to current config defaults.
+    agent = _agent()
+    apply_session_runtime_state(
+        _session_with_runtime(
+            model="removed-model",
+            active_main_model_profile="removed-main",
+            active_sub_model_profile="removed-sub",
+        ),
+        config,
+        agent,
+    )
+    assert agent.active_main_model_profile == "sonnet"
+    assert agent.llm.model == "model-sonnet"
+    assert agent.active_sub_model_profile == "flash"
+
+
+def test_restore_matches_unique_profile_by_model_and_skips_ambiguous_or_profileless() -> None:
+    config = _config()
+    config.model_profiles["flash"] = _profile("flash")
+    config.active_main_model_profile = "sonnet"
+    config.active_sub_model_profile = "sonnet"
+
+    # Unique match by model ID applies the matching profile cleanly.
+    agent = _agent()
+    apply_session_runtime_state(
+        _session_with_runtime(model="model-flash", active_main_model_profile=None, active_sub_model_profile="flash"),
+        config,
+        agent,
+    )
+    assert agent.active_main_model_profile == "flash"
+    assert agent.llm.model == "model-flash"
+    assert agent.active_sub_model_profile == "flash"
+
+    # Ambiguous model ID shared by two profiles keeps config default.
+    config.model_profiles["flash-mirror"] = _profile("flash")
+    agent = _agent()
+    apply_session_runtime_state(
+        _session_with_runtime(model="model-flash", active_main_model_profile=None),
+        config,
+        agent,
+    )
+    assert agent.active_main_model_profile == "sonnet"
+    assert agent.llm.model == "model-sonnet"
+
+    # Profileless legacy config still restores bare runtime.model.
+    legacy_config = _config()
+    legacy_config.model_profiles = {}
+    agent = _agent()
+    apply_session_runtime_state(
+        _session_with_runtime(model="custom-legacy-model", active_main_model_profile=None),
+        legacy_config,
+        agent,
+    )
+    assert agent.llm.model == "custom-legacy-model"
+    assert agent.active_main_model_profile is None

@@ -466,11 +466,23 @@ def apply_session_runtime_state(session: Session, config: Config, agent: Agent) 
     profiles = getattr(config, "model_profiles", {}) or {}
     if main_profile and main_profile in profiles:
         apply_main_model_profile(config, agent, main_profile, profiles[main_profile])
-    elif runtime.model:
-        agent.llm.model = runtime.model
-        agent.active_main_model_profile = None
+    elif not main_profile and runtime.model:
+        if profiles:
+            matches = [
+                (name, profile)
+                for name, profile in profiles.items()
+                if getattr(profile, "model", None) == runtime.model
+            ]
+            if len(matches) == 1:
+                matched_name, matched_profile = matches[0]
+                apply_main_model_profile(config, agent, matched_name, matched_profile)
+        else:
+            agent.llm.model = runtime.model
+            agent.active_main_model_profile = None
 
-    agent.active_sub_model_profile = runtime.active_sub_model_profile
+    sub_profile = runtime.active_sub_model_profile
+    if sub_profile and sub_profile in profiles:
+        agent.active_sub_model_profile = sub_profile
     plan_controller = getattr(agent, "plan_controller", None)
     if plan_controller is not None:
         plan_controller.restore(runtime.plan_state, runtime.progress_state)
